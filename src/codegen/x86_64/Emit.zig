@@ -16,6 +16,9 @@ code_offset_mapping: std.ArrayList(u32),
 relocs: std.ArrayList(Reloc),
 table_relocs: std.ArrayList(TableReloc),
 
+/// The frame the prologue sets up, for the Windows unwind tables.
+prologue: Prologue = .{},
+
 pub const Error = Lower.Error || error{
     AlreadyReported,
     EmitFail,
@@ -37,6 +40,7 @@ pub fn emitMir(emit: *Emit) Error!void {
         lowered_inst: for (lowered.insts, 0..) |lowered_inst, lowered_index| {
             if (lowered_inst.prefix == .directive) {
                 const start_offset: u32 = @intCast(emit.w.end);
+                emit.prologue.directive(lowered_inst);
                 switch (emit.debug_output) {
                     .dwarf => |dwarf| switch (lowered_inst.encoding.mnemonic) {
                         .@".cfi_def_cfa" => try dwarf.genDebugFrame(start_offset, .{ .def_cfa = .{
@@ -661,6 +665,10 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
+    if (emit.bin_file.cast(.coff2)) |coff| try coff.setUnwindInfo(
+        @fromBackingInt(@intCast(@backingInt(emit.atom_id))),
+        emit.prologue.unwindInfo(),
+    );
     for (emit.relocs.items) |reloc| {
         const target = emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
@@ -758,6 +766,7 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         else => |e| return e,
     };
     const end_offset: u32 = @intCast(emit.w.end);
+    emit.prologue.inst(lowered_inst, start_offset, end_offset);
     for (reloc_info) |reloc| switch (reloc.target) {
         .inst => |target_inst| {
             const inst_length: u4 = @intCast(end_offset - start_offset);
@@ -946,6 +955,117 @@ fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
     };
 }
 
+/// Reads the frame that `CodeGen.gen` sets up off the prologue as it is emitted: `push rbp`,
+/// `mov rbp, rsp` and `.cfi_def_cfa_register rbp`, then a push of each callee-saved register,
+/// which `.cfi_rel_offset` directives follow. The COFF linker turns it into the x64 Windows
+/// unwind tables (`.pdata` and `.xdata`), without which Windows cannot walk past the function:
+/// no stack traces, no structured exceptions and no SEH `longjmp` through it.
+const Prologue = struct {
+    state: enum { push_rbp, mov_rbp, def_cfa, pushes, saves, done, unknown } = .push_rbp,
+    /// The end of `mov rbp, rsp`.
+    frame_end: u8 = 0,
+    pushes: [16]Push = undefined,
+    len: u8 = 0,
+    saves: u8 = 0,
+
+    const Push = struct { reg: Register, end: u8 };
+
+    fn inst(p: *Prologue, lowered: Instruction, start: u32, end: u32) void {
+        switch (p.state) {
+            .push_rbp => p.state = if (start == 0 and isPush(lowered) == .rbp) .mov_rbp else .unknown,
+            .mov_rbp => {
+                const ops = lowered.ops;
+                p.state = if (lowered.encoding.mnemonic == .mov and
+                    ops[0] == .reg and ops[0].reg == .rbp and
+                    ops[1] == .reg and ops[1].reg == .rsp and ops[2] == .none)
+                    .def_cfa
+                else
+                    .unknown;
+                p.frame_end = @intCast(end);
+            },
+            .def_cfa => p.state = .unknown,
+            .pushes => if (isPush(lowered)) |reg| {
+                if (p.len == p.pushes.len or end > std.math.maxInt(u8)) {
+                    p.state = .unknown;
+                    return;
+                }
+                p.pushes[p.len] = .{ .reg = reg, .end = @intCast(end) };
+                p.len += 1;
+            } else p.finish(),
+            .saves => p.finish(),
+            .done, .unknown => {},
+        }
+    }
+
+    fn directive(p: *Prologue, lowered: Instruction) void {
+        const ops = lowered.ops;
+        switch (p.state) {
+            .push_rbp, .done, .unknown => {},
+            .mov_rbp => {},
+            .def_cfa => p.state = if (lowered.encoding.mnemonic == .@".cfi_def_cfa_register" and
+                ops[0] == .reg and ops[0].reg == .rbp) .pushes else .unknown,
+            .pushes, .saves => {
+                if (lowered.encoding.mnemonic != .@".cfi_rel_offset") return p.finish();
+                // The push that ends at `rbp - 8 * (i + 1)` saved register `i`.
+                const off = ops[1].imm.signed;
+                if (off >= 0 or @mod(off, 8) != 0 or @divExact(-off, 8) > p.len or
+                    p.pushes[@intCast(@divExact(-off, 8) - 1)].reg != ops[0].reg)
+                {
+                    p.state = .unknown;
+                    return;
+                }
+                p.saves += 1;
+                p.state = .saves;
+            },
+        }
+    }
+
+    fn finish(p: *Prologue) void {
+        // Pushes no `.cfi_rel_offset` follows belong to the body: the frame saves no register.
+        if (p.saves == 0) p.len = 0;
+        p.state = if (p.saves == p.len) .done else .unknown;
+    }
+
+    fn isPush(lowered: Instruction) ?Register {
+        if (lowered.encoding.mnemonic != .push) return null;
+        const ops = lowered.ops;
+        if (ops[0] != .reg or ops[1] != .none) return null;
+        const reg = ops[0].reg;
+        if (reg.class() != .general_purpose or reg.to64() != reg) return null;
+        return reg;
+    }
+
+    /// The x64 Windows UNWIND_INFO of the frame, or null when the function did not set one up,
+    /// as a naked function does not.
+    fn unwindInfo(p: *Prologue) ?link.File.Coff2.X64UnwindInfo {
+        switch (p.state) {
+            .pushes, .saves => p.finish(),
+            else => {},
+        }
+        if (p.state != .done) return null;
+        // The unwinder restores the saved registers relative to the frame register, which it
+        // takes to be set up after the pushes, at `rsp + 16 * frame_offset`: rbp is that when
+        // the pushes are even, and with an odd count an 8-byte allocation, which the unwinder
+        // undoes and the code never makes, takes up the difference.
+        const frame_offset: u4 = @intCast((p.len + 1) / 2);
+        const prolog_end: u8 = if (p.len > 0) p.pushes[p.len - 1].end else p.frame_end;
+        var info: link.File.Coff2.X64UnwindInfo = .{
+            .size_of_prolog = prolog_end,
+            .frame_register = @intCast(Register.rbp.enc()),
+            .frame_offset = frame_offset,
+        };
+        info.add(prolog_end, .set_fpreg, 0);
+        if (p.len % 2 == 1) info.add(prolog_end, .alloc_small, 0);
+        var i = p.len;
+        while (i > 0) {
+            i -= 1;
+            info.add(p.pushes[i].end, .push_nonvol, @intCast(p.pushes[i].reg.enc()));
+        }
+        info.add(1, .push_nonvol, @intCast(Register.rbp.enc()));
+        return info;
+    }
+};
+
 const Reloc = struct {
     /// Offset of the instruction.
     inst_offset: u32,
@@ -992,6 +1112,7 @@ fn dbgAdvancePCAndLine(emit: *Emit, loc: Loc) Error!void {
 
 const assert = std.debug.assert;
 const bits = @import("bits.zig");
+const Register = bits.Register;
 const codegen = @import("../../codegen.zig");
 const Emit = @This();
 const encoder = @import("encoder.zig");

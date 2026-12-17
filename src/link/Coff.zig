@@ -67,6 +67,8 @@ section_merges: std.array_hash_map.Auto(String, String),
 section_merge_pending_index: u32,
 /// The tables packed with no gaps: `.ctors`, `.dtors` and `.CRT` (see `PackedList`).
 packed_lists: [3]PackedList,
+/// The x64 unwind tables: what `.pdata` and `.xdata` hold (see `Unwind`).
+unwind: Unwind,
 symbols: std.ArrayList(Symbol),
 globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
@@ -1666,6 +1668,7 @@ fn create(
         .section_merges = .empty,
         .section_merge_pending_index = 0,
         .packed_lists = .{ .{}, .{}, .{} },
+        .unwind = .{},
         .symbols = .empty,
         .globals = .empty,
         .global_pending_index = 0,
@@ -1742,6 +1745,7 @@ pub fn deinit(coff: *Coff) void {
     coff.pseudo_section_table.deinit(gpa);
     coff.object_section_table.deinit(gpa);
     for (&coff.packed_lists) |*list| list.entries.deinit(gpa);
+    coff.unwind.deinit(gpa);
     coff.symbols.deinit(gpa);
     coff.globals.deinit(gpa);
     coff.navs.deinit(gpa);
@@ -3580,6 +3584,159 @@ fn addPackedListEntry(coff: *Coff, list: *PackedList, name: String, opts: Mapped
     const ni = try list.section_si.node(coff).addHeaderChildAfter(&coff.mf, gpa, prev_ni, opts);
     list.entries.insertAssumeCapacity(insert_index, .{ .name = name, .ni = ni });
     return ni;
+}
+
+/// An x64 UNWIND_INFO with no handler, as the x86_64 backend builds it for a function.
+pub const X64UnwindInfo = struct {
+    size_of_prolog: u8,
+    frame_register: u4,
+    frame_offset: u4,
+    count: u8 = 0,
+    /// In the order the unwinder reads them: the reverse of the prologue's.
+    codes: [max_codes][2]u8 = undefined,
+
+    pub const max_codes = 20;
+
+    pub const Op = enum(u4) {
+        push_nonvol = 0,
+        alloc_large = 1,
+        alloc_small = 2,
+        set_fpreg = 3,
+    };
+
+    /// `code_offset` is where in the prologue the operation ends.
+    pub fn add(info: *X64UnwindInfo, code_offset: u8, op: Op, op_info: u4) void {
+        info.codes[info.count] = .{ code_offset, @as(u8, @backingInt(op)) | @as(u8, op_info) << 4 };
+        info.count += 1;
+    }
+
+    fn encode(info: *const X64UnwindInfo) Unwind.Info {
+        var bytes: Unwind.Info = @splat(0);
+        bytes[0] = 1; // version 1, no handler
+        bytes[1] = info.size_of_prolog;
+        bytes[2] = info.count;
+        bytes[3] = @as(u8, info.frame_register) | @as(u8, info.frame_offset) << 4;
+        for (info.codes[0..info.count], 0..) |code, i| bytes[4 + 2 * i ..][0..2].* = code;
+        return bytes;
+    }
+};
+
+/// The x64 unwind tables of an image. Windows finds a function's UNWIND_INFO (in `.xdata`)
+/// through the exception directory: a table of RUNTIME_FUNCTIONs (`.pdata`) sorted by address.
+/// A function missing from it is taken for a leaf whose return address is at `rsp`, so nothing
+/// can walk past its frame: no stack trace, no structured exception, no SEH `longjmp`.
+const Unwind = struct {
+    /// The UNWIND_INFO of each Zig function, by its symbol: an index into `infos`.
+    funcs: std.array_hash_map.Auto(Symbol.Index, u32) = .empty,
+    /// The distinct UNWIND_INFOs of Zig functions, written after the table.
+    infos: std.array_hash_map.Auto(Info, void) = .empty,
+    /// The builtin holding the table, then `infos`.
+    si: Symbol.Index = .null,
+
+    const Info = [4 + 2 * X64UnwindInfo.max_codes]u8;
+
+    fn deinit(unwind: *Unwind, gpa: std.mem.Allocator) void {
+        unwind.funcs.deinit(gpa);
+        unwind.infos.deinit(gpa);
+    }
+
+    fn infoLen(info: *const Info) u32 {
+        // The codes are padded to an even count.
+        return 4 + 2 * std.mem.alignForward(u32, info[2], 2);
+    }
+};
+
+/// Records the UNWIND_INFO of a Zig function, or that it has none.
+pub fn setUnwindInfo(coff: *Coff, si: Symbol.Index, info: ?X64UnwindInfo) !void {
+    // TODO: an object needs `.pdata` and `.xdata` sections with relocations instead.
+    if (!coff.isImage()) return;
+    const gpa = coff.base.comp.gpa;
+    const encoded = (info orelse {
+        _ = coff.unwind.funcs.swapRemove(si);
+        return;
+    }).encode();
+    const gop = try coff.unwind.infos.getOrPut(gpa, encoded);
+    try coff.unwind.funcs.put(gpa, si, @intCast(gop.index));
+}
+
+/// Writes the RUNTIME_FUNCTION table sorted by address, then the UNWIND_INFOs of Zig functions,
+/// and points the exception directory at the table. It runs at the end of every flush of an
+/// image, once every symbol has its final address.
+fn flushUnwind(coff: *Coff, tid: Zcu.PerThread.Id) !void {
+    const comp = coff.base.comp;
+    const gpa = comp.gpa;
+    const unwind = &coff.unwind;
+    const count = unwind.funcs.count();
+    if (count == 0 and unwind.si == .null) return;
+
+    const entry_size = 12;
+    const table_len: u32 = @intCast(entry_size * count);
+    const info_offsets = try gpa.alloc(u32, unwind.infos.count());
+    defer gpa.free(info_offsets);
+    var len = table_len;
+    for (unwind.infos.keys(), info_offsets) |*info, *offset| {
+        offset.* = len;
+        len += Unwind.infoLen(info);
+    }
+
+    if (unwind.si == .null) {
+        try coff.nodes.ensureUnusedCapacity(gpa, 1);
+        try coff.symbols.ensureUnusedCapacity(gpa, 1);
+        const ni = try Symbol.Index.rdata.node(coff).addFloatingChild(&coff.mf, gpa, .{
+            .size = len,
+            .alignment = .@"4",
+            .moved = true,
+        });
+        unwind.si = coff.addSymbolAssumeCapacity();
+        coff.nodes.appendAssumeCapacity(.{ .builtin = unwind.si });
+        const sym = unwind.si.get(coff);
+        sym.ni = .wrap(ni);
+        sym.section_number = Symbol.Index.rdata.get(coff).section_number;
+    } else try unwind.si.node(coff).ensureMinimumSize(&coff.mf, gpa, len);
+    while (try coff.idle(tid)) {}
+
+    const RuntimeFunction = struct {
+        begin: u32,
+        end: u32,
+        info: u32,
+
+        fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+            return lhs.begin < rhs.begin;
+        }
+    };
+    var entries: std.ArrayList(RuntimeFunction) = try .initCapacity(gpa, count);
+    defer entries.deinit(gpa);
+    const unwind_rva = unwind.si.get(coff).rva;
+    for (unwind.funcs.keys(), unwind.funcs.values()) |si, info_index| {
+        const sym = si.get(coff);
+        // An exported function's last alias holds its size (see `updateExportInner`).
+        var last_alias = sym;
+        while (last_alias.flags.extra_tag == .next_alias_si) last_alias = last_alias.extra.next_alias_si.get(coff);
+        if (sym.ni == .none or last_alias.size() == 0) continue;
+        entries.appendAssumeCapacity(.{
+            .begin = sym.rva,
+            .end = sym.rva + last_alias.size(),
+            .info = unwind_rva + info_offsets[info_index],
+        });
+    }
+    std.mem.sortUnstable(RuntimeFunction, entries.items, {}, RuntimeFunction.lessThan);
+
+    const slice = unwind.si.node(coff).slice(&coff.mf);
+    const target_endian = coff.targetEndian();
+    for (entries.items, 0..) |entry, i| {
+        const bytes = slice[entry_size * i ..][0..entry_size];
+        std.mem.writeInt(u32, bytes[0..4], entry.begin, target_endian);
+        std.mem.writeInt(u32, bytes[4..8], entry.end, target_endian);
+        std.mem.writeInt(u32, bytes[8..12], entry.info, target_endian);
+    }
+    for (unwind.infos.keys(), info_offsets) |*info, offset| {
+        const info_len = Unwind.infoLen(info);
+        @memcpy(slice[offset..][0..info_len], info[0..info_len]);
+    }
+
+    const directory = coff.dataDirectoryPtr(.EXCEPTION);
+    coff.targetStore(&directory.virtual_address, if (entries.items.len > 0) unwind_rva else 0);
+    coff.targetStore(&directory.size, @intCast(entry_size * entries.items.len));
 }
 
 fn objectSectionParentName(coff: *Coff, name: []const u8) []const u8 {
@@ -5982,8 +6139,16 @@ pub fn flush(
     }
     while (try coff.idle(tid)) {}
 
-    if (coff.isImage())
+    if (coff.isImage()) {
+        coff.flushUnwind(tid) catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to write the unwind tables: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
         try coff.reportUndefs(tid);
+    }
 
     if (comp.emit_implib) |implib_file|
         coff.flushImplib(implib_file) catch |err|
