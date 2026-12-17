@@ -65,8 +65,8 @@ pseudo_section_table: std.array_hash_map.Auto(String, Symbol.Index),
 object_section_table: std.array_hash_map.Auto(String, Symbol.Index),
 section_merges: std.array_hash_map.Auto(String, String),
 section_merge_pending_index: u32,
-/// The tables packed with no gaps: `.ctors` and `.dtors` (see `PackedList`).
-packed_lists: [2]PackedList,
+/// The tables packed with no gaps: `.ctors`, `.dtors` and `.CRT` (see `PackedList`).
+packed_lists: [3]PackedList,
 symbols: std.ArrayList(Symbol),
 globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
@@ -1665,7 +1665,7 @@ fn create(
         .object_section_table = .empty,
         .section_merges = .empty,
         .section_merge_pending_index = 0,
-        .packed_lists = .{ .{}, .{} },
+        .packed_lists = .{ .{}, .{}, .{} },
         .symbols = .empty,
         .globals = .empty,
         .global_pending_index = 0,
@@ -2272,7 +2272,7 @@ pub fn initBuiltins(coff: *Coff) !void {
         try coff.section_merges.put(gpa, .@".ctors", .@".rdata");
         try coff.section_merges.put(gpa, .@".dtors", .@".rdata");
 
-        for (lists, &coff.packed_lists) |list, *packed_list| {
+        for (lists, coff.packed_lists[0..2]) |list, *packed_list| {
             const addr_info = coff.targetAddrInfo();
 
             // Any .(c|d)tor$(.*) input sections will merge in between these sections
@@ -3520,9 +3520,10 @@ fn pseudoSectionMapIndex(
 }
 
 /// A table that a reader walks up to its first null entry: MinGW's `__CTOR_LIST__` and
-/// `__DTOR_LIST__`. Each is one object section whose entries are header children, packed with
-/// no gaps. Spread over several object sections, the spare room an object section keeps at its
-/// end would put a null between two entries and end the table early.
+/// `__DTOR_LIST__`, and in an image the `.CRT$X*` tables, whose TLS callbacks the Windows loader
+/// reads that way. Each is one object section whose entries are header children, packed with no
+/// gaps. Spread over several object sections, the spare room an object section keeps at its end
+/// would put a null between two entries and end the table early.
 const PackedList = struct {
     /// The table's object section; `.null` until the table exists.
     section_si: Symbol.Index = .null,
@@ -3533,13 +3534,14 @@ const PackedList = struct {
 
     const Entry = struct { name: String, ni: MappedFile.Node.Index };
     /// The object section of each table, in `Coff.packed_lists` order.
-    const section_names = [_][]const u8{ ".ctors", ".dtors" };
+    const section_names = [_][]const u8{ ".ctors", ".dtors", ".CRT" };
 };
 
 /// The packed table an input section belongs to. GNU names a MinGW list entry with a priority
 /// `.ctors.NNNNN` (`.dtors.NNNNN`); the MinGW lists exist only when the image links MinGW's CRT.
+/// In an image, every `.CRT$` section joins the `.CRT` table.
 fn packedListIndex(coff: *Coff, name: []const u8) ?usize {
-    for (PackedList.section_names, &coff.packed_lists, 0..) |prefix, *list, index| {
+    for (PackedList.section_names[0..2], coff.packed_lists[0..2], 0..) |prefix, *list, index| {
         if (list.section_si == .null or !std.mem.startsWith(u8, name, prefix)) continue;
         const rest = name[prefix.len..];
         if (rest.len == 0) return index;
@@ -3547,6 +3549,7 @@ fn packedListIndex(coff: *Coff, name: []const u8) ?usize {
         for (rest[1..]) |char| if (!std.ascii.isDigit(char)) return null;
         return index;
     }
+    if (coff.isImage() and std.mem.startsWith(u8, name, ".CRT$")) return 2;
     return null;
 }
 
@@ -3559,7 +3562,8 @@ fn packedListSection(coff: *Coff, index: usize, alignment: Alignment, attributes
 }
 
 /// Adds an input section to a packed table where GNU and Microsoft linkers place it: sorted
-/// by section name (`.ctors` before `.ctors.NNNNN`), each name's entries in load order.
+/// by section name (`.ctors` before `.ctors.NNNNN`, `.CRT$XLA` before `.CRT$XLC`), each name's
+/// entries in load order.
 fn addPackedListEntry(coff: *Coff, list: *PackedList, name: String, opts: MappedFile.Node.AddOptions) !MappedFile.Node.Index {
     const gpa = coff.base.comp.gpa;
     const name_slice = name.toSlice(coff);
