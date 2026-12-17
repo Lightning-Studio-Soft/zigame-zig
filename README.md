@@ -1,3 +1,45 @@
+# zigame-zig
+
+> **This is not Zig.** zigame-zig is an unofficial, AI-written patch set on top of the Zig
+> compiler, used by the [zigame](https://github.com/Lightning-Studio-Soft/zigame) game engine to
+> build for Windows with Zig's own x86_64 backend and COFF linker. It is not affiliated with or
+> endorsed by the Zig project.
+>
+> - **It is never submitted upstream.** Zig's code of conduct forbids AI-generated contributions,
+>   so none of these patches will be offered to Zig.
+> - **Don't report its bugs to Zig.** Something that breaks only with this build is ours: report it
+>   at <https://github.com/Lightning-Studio-Soft/zigame-zig/issues>.
+> - **Zig's licence and copyright stay.** Zig is MIT-licensed, copyright Zig contributors (see
+>   [LICENSE](LICENSE)); the patches are under the same licence.
+
+## What is here
+
+- The branch `zigame` is a series of small commits on top of the tag
+  `upstream-0.17.0-dev.1963+e00c6c439`, the Zig commit zigame pins. Each fix is one commit with a
+  test from Zig's own suites that fails without it, except one memory-safety fix whose failure cannot
+  be forced (its commit says so); `git log upstream-0.17.0-dev.1963+e00c6c439..zigame` lists them.
+  When zigame moves to a newer Zig, the series is rebased onto that commit, and a fix that upstream
+  has made its own is dropped.
+- [`zigame/build-windows.sh`](zigame/build-windows.sh) builds the x86_64-windows compiler from
+  this tree, on Linux, with the LLVM dev kit it downloads from ziglang.org and checks.
+
+Pass `-Dversion-string=0.17.0-dev.1963+e00c6c439` to every `zig build` in this tree, the tests
+included. Zig takes its version from `git describe`, which finds the `upstream-…` tag and fails,
+and zigame's `tools/zig` accepts only a compiler that reports the version it pins.
+
+Because it reports the same version, this compiler shares cached builds with the Zig release of
+that version. If you use both on one machine, give this one its own caches
+(`ZIG_GLOBAL_CACHE_DIR`, and `ZIG_LOCAL_CACHE_DIR` for a project both build), or one may reuse
+what the other built.
+
+To run the tests for the fixes (on Windows the programs also run; elsewhere they only build):
+
+```
+zig build test-link -Dversion-string=0.17.0-dev.1963+e00c6c439 -Dtest-target-filter=x86_64-windows-gnu
+```
+
+---
+
 ![ZIG](https://ziglang.org/img/zig-logo-dynamic.svg)
 
 A general-purpose programming language and toolchain for maintaining
