@@ -3,6 +3,7 @@ pub fn addCases(ctx: *LinkContext) void {
     addDrectveLongArgument(ctx);
     addImportNameExportas(ctx);
     addWeakAliasNoArchiveLoad(ctx);
+    addObjectSectionAlignment(ctx);
 
     if (ctx.includeTest("ctor-dtor")) |case| {
         if (!ctx.link_libc) return;
@@ -152,6 +153,50 @@ fn addWeakAliasNoArchiveLoad(ctx: *LinkContext) void {
 
     const run = case.addRunArtifact(exe);
     run.addCheck(.{ .expect_term = .{ .exited = 42 } });
+}
+
+fn addObjectSectionAlignment(ctx: *LinkContext) void {
+    const case = ctx.includeTest("object-section-alignment") orelse return;
+
+    // With -fdata-sections each global is its own `.data$name` section, with its own alignment,
+    // and these sort into `.data` by name: blob16, blob32, blob4, blob64, blob8, odd1, odd3, two.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_flags = &.{"-fdata-sections"},
+        .c_source_bytes =
+        \\_Alignas(4) char blob4[4] = {1};
+        \\_Alignas(8) char blob8[8] = {1};
+        \\_Alignas(16) char blob16[16] = {1};
+        \\_Alignas(32) char blob32[32] = {1};
+        \\_Alignas(64) char blob64[64] = {1};
+        \\char odd1[1] = {1};
+        \\char odd3[3] = {1};
+        \\short two = 1;
+        \\static int misaligned(const void *pointer, unsigned long long alignment) {
+        \\    return (unsigned long long)pointer % alignment != 0;
+        \\}
+        \\int misaligned_count(void) {
+        \\    return misaligned(blob4, 4) + misaligned(blob8, 8) + misaligned(blob16, 16) +
+        \\        misaligned(blob32, 32) + misaligned(blob64, 64) + misaligned(&two, 2);
+        \\}
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\extern fn misaligned_count() c_int;
+        \\pub fn main() u8 {
+        \\    return @intCast(misaligned_count());
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 0 } });
 }
 
 const LinkContext = @import("../tests.zig").LinkContext;

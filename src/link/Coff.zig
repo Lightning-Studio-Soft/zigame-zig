@@ -3584,10 +3584,23 @@ fn objectSectionMapIndex(
         try parent_ni.realign(&coff.mf, gpa, alignment);
     }
 
-    const old_alignment = sym.ni.unwrap().?.alignment(&coff.mf);
-    if (alignment.compare(.gt, old_alignment)) {
-        log.debug("realignObject({s}) {d}->{d}", .{ name.toSlice(coff), old_alignment, alignment });
-        try sym.ni.unwrap().?.realign(&coff.mf, gpa, alignment);
+    // Object sections are header nodes, packed with no padding between them, and a header
+    // node's size, not its offset, is aligned. Keeping their alignments non-increasing in
+    // section order makes every size before a section a multiple of its alignment, so it
+    // starts aligned: this one takes at least the next one's alignment, and the ones before
+    // it at least this one's.
+    const object_ni = sym.ni.unwrap().?;
+    var needed = alignment.max(object_ni.alignment(&coff.mf));
+    if (object_ni.next(&coff.mf).unwrap()) |next_ni| {
+        if (next_ni.position(&coff.mf) == .header) needed = needed.max(next_ni.alignment(&coff.mf));
+    }
+    var realign_oni: MappedFile.Node.Index.Optional = .wrap(object_ni);
+    while (realign_oni.unwrap()) |realign_ni| : (realign_oni = realign_ni.prev(&coff.mf)) {
+        const old_alignment = realign_ni.alignment(&coff.mf);
+        if (needed.compare(.gt, old_alignment)) {
+            log.debug("realignObject({s}, {d}) {d}->{d}", .{ name.toSlice(coff), realign_ni, old_alignment, needed });
+            try realign_ni.realign(&coff.mf, gpa, needed);
+        } else if (realign_ni != object_ni) break; // the ones before it are aligned at least as much
     }
 
     try coff.verifyParentSectionAttributes(
