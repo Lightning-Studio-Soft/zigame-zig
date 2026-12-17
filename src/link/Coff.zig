@@ -3630,14 +3630,20 @@ const Unwind = struct {
     funcs: std.array_hash_map.Auto(Symbol.Index, u32) = .empty,
     /// The distinct UNWIND_INFOs of Zig functions, written after the table.
     infos: std.array_hash_map.Auto(Info, void) = .empty,
+    /// The RUNTIME_FUNCTIONs of objects' `.pdata` sections: begin, end and UNWIND_INFO.
+    objects: std.ArrayList([3]Ref) = .empty,
     /// The builtin holding the table, then `infos`.
     si: Symbol.Index = .null,
 
     const Info = [4 + 2 * X64UnwindInfo.max_codes]u8;
 
+    /// A place that an object's `.pdata` names: a symbol, and an offset from it.
+    const Ref = struct { si: Symbol.Index, addend: u32 };
+
     fn deinit(unwind: *Unwind, gpa: std.mem.Allocator) void {
         unwind.funcs.deinit(gpa);
         unwind.infos.deinit(gpa);
+        unwind.objects.deinit(gpa);
     }
 
     fn infoLen(info: *const Info) u32 {
@@ -3666,7 +3672,7 @@ fn flushUnwind(coff: *Coff, tid: Zcu.PerThread.Id) !void {
     const comp = coff.base.comp;
     const gpa = comp.gpa;
     const unwind = &coff.unwind;
-    const count = unwind.funcs.count();
+    const count = unwind.funcs.count() + unwind.objects.items.len;
     if (count == 0 and unwind.si == .null) return;
 
     const entry_size = 12;
@@ -3718,6 +3724,14 @@ fn flushUnwind(coff: *Coff, tid: Zcu.PerThread.Id) !void {
             .end = sym.rva + last_alias.size(),
             .info = unwind_rva + info_offsets[info_index],
         });
+    }
+    for (unwind.objects.items) |refs| {
+        var rvas: [3]u32 = undefined;
+        for (refs, &rvas) |ref, *rva| {
+            const sym = ref.si.get(coff);
+            if (sym.ni == .none) break;
+            rva.* = sym.rva + ref.addend;
+        } else entries.appendAssumeCapacity(.{ .begin = rvas[0], .end = rvas[1], .info = rvas[2] });
     }
     std.mem.sortUnstable(RuntimeFunction, entries.items, {}, RuntimeFunction.lessThan);
 
@@ -4259,6 +4273,8 @@ fn loadObject(
             include,
             skip,
         },
+        /// An x64 `.pdata` section, whose entries go to `coff.unwind`.
+        unwind: bool = false,
     };
 
     const sections: []PendingInputSection = if (coff.isImage()) sections: {
@@ -4878,10 +4894,12 @@ fn loadObject(
             .pending => unreachable,
         }
 
-        // Until we support sorting .pdata, we shouldn't merge these in, the result would be invalid
+        // The image has one `.pdata` table, sorted by address, which `flushUnwind` writes.
         const section_name = section.name.toSlice(coff);
-        if (std.mem.startsWith(u8, section_name, ".pdata"))
+        if (std.mem.startsWith(u8, section_name, ".pdata")) {
+            section.unwind = header.machine == .AMD64;
             continue;
+        }
 
         num_included_sections += 1;
         num_included_symbols += section.num_symbols;
@@ -5164,6 +5182,54 @@ fn loadObject(
                 .pending,
                 .{ .u16 = reloc.type },
             );
+        }
+    }
+
+    // An x64 `.pdata` section is read into `coff.unwind`, which `flushUnwind` sorts with the
+    // entries of Zig functions into the image's one table. Each entry is three image-relative
+    // addresses (begin, end and UNWIND_INFO) that relocations fill in.
+    for (sections) |section| {
+        if (!section.unwind) continue;
+        const entry_size = 12;
+        const data = try gpa.alloc(u8, section.header.size_of_raw_data);
+        defer gpa.free(data);
+        try fr.seekTo(fl.offset + section.header.pointer_to_raw_data);
+        try r.readSliceAll(data);
+        const refs = try gpa.alloc(?Unwind.Ref, data.len / 4);
+        defer gpa.free(refs);
+        @memset(refs, null);
+
+        try fr.seekTo(fl.offset + section.header.pointer_to_relocations);
+        for (0..section.header.number_of_relocations) |reloc_i| {
+            var reloc: std.coff.Relocation = undefined;
+            @memcpy(std.mem.asBytes(&reloc)[0..relocation_size], try r.take(relocation_size));
+            if (target_endian != native_endian)
+                std.mem.byteSwapAllFields(std.coff.Relocation, &reloc);
+            const offset = reloc.virtual_address -% section.header.virtual_address;
+            if (reloc.type != @backingInt(std.coff.IMAGE.REL.AMD64.ADDR32NB) or
+                offset % 4 != 0 or offset / 4 >= refs.len)
+                return diags.failParse(path, "unexpected relocation 0x{x} in section '{s}' of {f}{f}", .{
+                    reloc_i,
+                    section.name.toSlice(coff),
+                    path.fmtEscapeString(),
+                    fmtMemberNameString(member_name),
+                });
+            const symbol = pending_symbols.getPtr(reloc.symbol_table_index) orelse continue;
+            if (symbol.si == .null) continue;
+            refs[offset / 4] = .{
+                .si = symbol.si,
+                .addend = std.mem.readInt(u32, data[offset..][0..4], target_endian),
+            };
+        }
+
+        try coff.unwind.objects.ensureUnusedCapacity(gpa, data.len / entry_size);
+        for (0..data.len / entry_size) |entry_i| {
+            const entry_refs = refs[entry_i * 3 ..][0..3];
+            coff.unwind.objects.appendAssumeCapacity(.{
+                entry_refs[0] orelse continue,
+                entry_refs[1] orelse continue,
+                entry_refs[2] orelse continue,
+            });
         }
     }
 

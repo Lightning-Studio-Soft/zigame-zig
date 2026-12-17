@@ -1,6 +1,10 @@
 pub fn addCases(ctx: *LinkContext) void {
     // The unwind tests build on the frame layout of the self-hosted backend.
-    if (ctx.target.result.cpu.arch == .x86_64 and !ctx.use_llvm) addUnwindZigFrames(ctx);
+    if (ctx.target.result.cpu.arch == .x86_64 and !ctx.use_llvm) {
+        addUnwindZigFrames(ctx);
+        addUnwindCFrames(ctx);
+        addUnwindLongjmp(ctx);
+    }
 
     if (ctx.includeTest("many-long-section-names")) |case| {
         // Each long name grows the linker's string table; an object section's name must be read
@@ -140,6 +144,163 @@ fn addUnwindZigFrames(ctx: *LinkContext) void {
         \\}
         ,
     });
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+}
+
+fn addUnwindCFrames(ctx: *LinkContext) void {
+    const case = ctx.includeTest("unwind-c-frames") orelse return;
+
+    // A C function's unwind entry comes from its object's `.pdata`. Here one saves and clears
+    // the registers that its Zig caller set, then calls back into Zig, which unwinds through it.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\void c_call(void (*callback)(void)) {
+        \\    __asm__ volatile(
+        \\        "xorl %%ebx, %%ebx\n\txorl %%esi, %%esi\n\txorl %%edi, %%edi\n\t"
+        \\        "xorl %%r12d, %%r12d\n\txorl %%r13d, %%r13d\n\txorl %%r14d, %%r14d\n\txorl %%r15d, %%r15d"
+        \\        ::: "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15");
+        \\    callback();
+        \\}
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\const windows = @import("std").os.windows;
+        \\extern "ntdll" fn RtlCaptureContext(context: *windows.CONTEXT) callconv(.winapi) void;
+        \\extern "ntdll" fn RtlLookupFunctionEntry(pc: usize, image_base: *usize, history: ?*anyopaque) callconv(.winapi) ?*windows.RUNTIME_FUNCTION;
+        \\extern "ntdll" fn RtlVirtualUnwind(
+        \\    handler_type: u32,
+        \\    image_base: usize,
+        \\    pc: usize,
+        \\    entry: *windows.RUNTIME_FUNCTION,
+        \\    context: *windows.CONTEXT,
+        \\    handler_data: *?*anyopaque,
+        \\    establisher_frame: *usize,
+        \\    context_pointers: ?*anyopaque,
+        \\) callconv(.winapi) ?*anyopaque;
+        \\extern fn c_call(callback: *const fn () callconv(.c) void) void;
+        \\
+        \\var unwound: [3]windows.CONTEXT = undefined;
+        \\var unwound_ok: bool = false;
+        \\var callee_result: usize = 0;
+        \\
+        \\fn unwind(context: *windows.CONTEXT) bool {
+        \\    var image_base: usize = 0;
+        \\    const entry = RtlLookupFunctionEntry(context.Rip, &image_base, null) orelse return false;
+        \\    var handler_data: ?*anyopaque = null;
+        \\    var establisher_frame: usize = 0;
+        \\    _ = RtlVirtualUnwind(0, image_base, context.Rip, entry, context, &handler_data, &establisher_frame, null);
+        \\    return true;
+        \\}
+        \\
+        \\fn callback() callconv(.c) void {
+        \\    var context: windows.CONTEXT = undefined;
+        \\    RtlCaptureContext(&context);
+        \\    unwound_ok = true;
+        \\    for (&unwound) |*caller| {
+        \\        unwound_ok = unwound_ok and unwind(&context);
+        \\        caller.* = context;
+        \\    }
+        \\}
+        \\
+        \\/// Calls `c_call(callback)` with known values in the registers that a callee saves. The
+        \\/// stack is aligned by hand: this function makes no call of its own, so it need not keep it so.
+        \\noinline fn callWithKnownRegisters(caller_frame: usize) bool {
+        \\    // The result is kept: a discarded asm output crashes the x86_64 backend.
+        \\    callee_result = asm volatile (
+        \\        \\ movq $0x1111, %%rbx
+        \\        \\ movq $0x2222, %%rsi
+        \\        \\ movq $0x3333, %%rdi
+        \\        \\ movq $0x4444, %%r12
+        \\        \\ movq $0x5555, %%r13
+        \\        \\ movq $0x6666, %%r14
+        \\        \\ movq $0x7777, %%r15
+        \\        \\ movq %%rsp, %%r11
+        \\        \\ andq $-16, %%rsp
+        \\        \\ pushq %%r11
+        \\        \\ subq $40, %%rsp
+        \\        \\ callq *%%rax
+        \\        \\ addq $40, %%rsp
+        \\        \\ popq %%rsp
+        \\        : [ret] "={rax}" (-> usize),
+        \\        : [callee] "{rax}" (@intFromPtr(&c_call)),
+        \\          [callback] "{rcx}" (@intFromPtr(&callback)),
+        \\        : .{
+        \\          .rcx = true, .rdx = true, .rbx = true, .rsi = true, .rdi = true,
+        \\          .r8 = true, .r9 = true, .r10 = true, .r11 = true,
+        \\          .r12 = true, .r13 = true, .r14 = true, .r15 = true,
+        \\          .zmm0 = true, .zmm1 = true, .zmm2 = true, .zmm3 = true, .zmm4 = true, .zmm5 = true,
+        \\          .zmm6 = true, .zmm7 = true, .zmm8 = true, .zmm9 = true, .zmm10 = true, .zmm11 = true,
+        \\          .zmm12 = true, .zmm13 = true, .zmm14 = true, .zmm15 = true,
+        \\          .memory = true,
+        \\        });
+        \\    const in_c = &unwound[0];
+        \\    const caller = &unwound[1];
+        \\    return unwound_ok and in_c.Rbx == 0 and in_c.R15 == 0 and
+        \\        caller.Rbx == 0x1111 and caller.Rsi == 0x2222 and caller.Rdi == 0x3333 and
+        \\        caller.R12 == 0x4444 and caller.R13 == 0x5555 and caller.R14 == 0x6666 and
+        \\        caller.R15 == 0x7777 and caller.Rbp == @frameAddress() and
+        \\        unwound[2].Rip == @returnAddress() and unwound[2].Rbp == caller_frame;
+        \\}
+        \\
+        \\pub fn main() u8 {
+        \\    return if (callWithKnownRegisters(@frameAddress())) 0 else 1;
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+}
+
+fn addUnwindLongjmp(ctx: *LinkContext) void {
+    if (!ctx.link_libc) return;
+    const case = ctx.includeTest("unwind-longjmp") orelse return;
+
+    // MinGW's `longjmp` unwinds the stack to its `setjmp` (SEH), as Lua's errors do: every frame
+    // in between, C and Zig, needs its unwind entry.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\#include <setjmp.h>
+        \\static jmp_buf env;
+        \\void zig_frame(int value);
+        \\void c_throw(int value) { longjmp(env, value); }
+        \\int c_catch(int value) {
+        \\    int caught = setjmp(env);
+        \\    if (caught != 0) return caught;
+        \\    zig_frame(value);
+        \\    return 0;
+        \\}
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\extern fn c_catch(value: c_int) c_int;
+        \\extern fn c_throw(value: c_int) void;
+        \\export fn zig_frame(value: c_int) void {
+        \\    var frame: [64]c_int = undefined;
+        \\    for (&frame, 0..) |*slot, index| slot.* = value + @as(c_int, @intCast(index));
+        \\    c_throw(frame[1]);
+        \\}
+        \\pub fn main() u8 {
+        \\    return if (c_catch(41) == 42) 0 else 1;
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
 
     const run = case.addRunArtifact(exe);
     run.addCheck(.{ .expect_term = .{ .exited = 0 } });
