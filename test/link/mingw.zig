@@ -1,4 +1,7 @@
 pub fn addCases(ctx: *LinkContext) void {
+    // Before ctor-dtor, which returns from this function when there is no libc.
+    addDrectveLongArgument(ctx);
+
     if (ctx.includeTest("ctor-dtor")) |case| {
         if (!ctx.link_libc) return;
 
@@ -42,6 +45,30 @@ pub fn addCases(ctx: *LinkContext) void {
         const run = case.addRunArtifact(exe);
         run.addCheck(.{ .expect_term = .{ .exited = 42 } });
     }
+}
+
+fn addDrectveLongArgument(ctx: *LinkContext) void {
+    const case = ctx.includeTest("drectve-long-argument") orelse return;
+
+    // MinGW's libc++ objects carry `-exclude-symbols:` arguments longer than 128 bytes.
+    const long_name = "long_name_" ++ @as([300]u8, @splat('x'));
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes = "__asm__(\".section .drectve,\\\"yni\\\"\\n\\t.ascii \\\" -exclude-symbols:" ++
+            long_name ++ "\\\"\\n\\t.text\");\nint " ++ long_name ++ "(void) { return 42; }\n",
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes = "extern fn " ++ long_name ++ "() c_int;\n" ++
+            "pub fn main() u8 {\n    return @intCast(" ++ long_name ++ "());\n}\n",
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 42 } });
 }
 
 const LinkContext = @import("../tests.zig").LinkContext;

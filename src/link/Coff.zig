@@ -4366,14 +4366,20 @@ fn loadObject(
     for (sections) |*section| {
         if (section.header.flags.LNK_INFO) {
             if (std.mem.eql(u8, &section.header.name, ".drectve")) {
+                // Arguments can be longer than any fixed buffer (MinGW's libc++ objects carry
+                // `-exclude-symbols:` arguments of several hundred bytes): read the section whole.
+                const directives_len = section.header.size_of_raw_data;
+                if (@as(u64, section.header.pointer_to_raw_data) + directives_len > fl.size)
+                    return diags.failParse(path, "truncated .drectve section", .{});
                 try fr.seekTo(fl.offset + section.header.pointer_to_raw_data);
-                // TODO: Don't really want an additional buffer here, but want to limit to size_of_raw_data
-                var buf: [128]u8 = undefined;
-                var section_r = r.limited(.limited(section.header.size_of_raw_data), &buf);
-                while (section_r.interface.takeDelimiter(' ') catch |err| switch (err) {
-                    error.StreamTooLong => return diags.failParse(path, "unexpectedly long .drectve argument", .{}),
+                const directives = try gpa.alloc(u8, directives_len);
+                defer gpa.free(directives);
+                r.readSliceAll(directives) catch |err| switch (err) {
+                    error.EndOfStream => return diags.failParse(path, "truncated .drectve section", .{}),
                     else => |e| return e,
-                }) |arg| {
+                };
+                var args = std.mem.splitScalar(u8, directives, ' ');
+                while (args.next()) |arg| {
                     // Microsoft tools emit 3 space characters into this section even with /Zl
                     if (arg.len == 0) continue;
 
