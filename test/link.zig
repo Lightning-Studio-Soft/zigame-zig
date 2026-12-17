@@ -1,6 +1,8 @@
 pub fn addCases(ctx: *LinkContext) void {
     if (ctx.target.result.isMinGW())
         @import("link/mingw.zig").addCases(ctx);
+    if (ctx.target.result.ofmt == .coff)
+        @import("link/coff.zig").addCases(ctx);
 
     if (ctx.includeTest("static-lib")) |case| {
         const obj1 = case.addObject(.{

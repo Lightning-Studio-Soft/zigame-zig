@@ -3612,7 +3612,9 @@ fn objectSectionMapIndex(
     const osmi: Node.ObjectSectionMapIndex = @fromBackingInt(@intCast(object_section_gop.index));
     const sym = if (!object_section_gop.found_existing) sym: {
         try coff.ensureUnusedStringCapacity(name_slice.len);
-        const parent_name = coff.getOrPutStringAssumeCapacity(coff.objectSectionParentName(name_slice));
+        // Growing the string bytes may have moved them: read the name again.
+        const name_slice_now = name.toSlice(coff);
+        const parent_name = coff.getOrPutStringAssumeCapacity(coff.objectSectionParentName(name_slice_now));
         const parent = (try coff.pseudoSectionMapIndex(parent_name, alignment, effective_attributes)).symbol(coff);
         try coff.nodes.ensureUnusedCapacity(gpa, 1);
         try coff.symbols.ensureUnusedCapacity(gpa, 1);
@@ -3623,7 +3625,7 @@ fn objectSectionMapIndex(
             while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(&coff.mf)) {
                 switch (std.mem.order(
                     u8,
-                    name_slice,
+                    name_slice_now,
                     coff.getNode(child_ni).object_section.name(coff).toSlice(coff),
                 )) {
                     .lt => break,
