@@ -65,6 +65,8 @@ pseudo_section_table: std.array_hash_map.Auto(String, Symbol.Index),
 object_section_table: std.array_hash_map.Auto(String, Symbol.Index),
 section_merges: std.array_hash_map.Auto(String, String),
 section_merge_pending_index: u32,
+/// The tables packed with no gaps: `.ctors` and `.dtors` (see `PackedList`).
+packed_lists: [2]PackedList,
 symbols: std.ArrayList(Symbol),
 globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
@@ -1663,6 +1665,7 @@ fn create(
         .object_section_table = .empty,
         .section_merges = .empty,
         .section_merge_pending_index = 0,
+        .packed_lists = .{ .{}, .{} },
         .symbols = .empty,
         .globals = .empty,
         .global_pending_index = 0,
@@ -1738,6 +1741,7 @@ pub fn deinit(coff: *Coff) void {
     coff.section_table.deinit(gpa);
     coff.pseudo_section_table.deinit(gpa);
     coff.object_section_table.deinit(gpa);
+    for (&coff.packed_lists) |*list| list.entries.deinit(gpa);
     coff.symbols.deinit(gpa);
     coff.globals.deinit(gpa);
     coff.navs.deinit(gpa);
@@ -2268,7 +2272,7 @@ pub fn initBuiltins(coff: *Coff) !void {
         try coff.section_merges.put(gpa, .@".ctors", .@".rdata");
         try coff.section_merges.put(gpa, .@".dtors", .@".rdata");
 
-        for (lists) |list| {
+        for (lists, &coff.packed_lists) |list, *packed_list| {
             const addr_info = coff.targetAddrInfo();
 
             // Any .(c|d)tor$(.*) input sections will merge in between these sections
@@ -2295,6 +2299,7 @@ pub fn initBuiltins(coff: *Coff) !void {
             }));
             coff.nodes.appendAssumeCapacity(.{ .builtin = list_len_si });
             list_len_sym.section_number = start_sym.section_number;
+            packed_list.* = .{ .section_si = start_osmi.symbol(coff), .head_ni = list_len_sym.ni };
 
             const start_slice = list_len_sym.ni.unwrap().?.slice(&coff.mf);
             switch (addr_info.magic) {
@@ -3514,6 +3519,65 @@ fn pseudoSectionMapIndex(
     return psmi;
 }
 
+/// A table that a reader walks up to its first null entry: MinGW's `__CTOR_LIST__` and
+/// `__DTOR_LIST__`. Each is one object section whose entries are header children, packed with
+/// no gaps. Spread over several object sections, the spare room an object section keeps at its
+/// end would put a null between two entries and end the table early.
+const PackedList = struct {
+    /// The table's object section; `.null` until the table exists.
+    section_si: Symbol.Index = .null,
+    /// The node the entries go after (`__CTOR_LIST__`, `__DTOR_LIST__`), or `.none` for the start.
+    head_ni: MappedFile.Node.Index.Optional = .none,
+    /// The entries in table order, with the input section name that orders them.
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct { name: String, ni: MappedFile.Node.Index };
+    /// The object section of each table, in `Coff.packed_lists` order.
+    const section_names = [_][]const u8{ ".ctors", ".dtors" };
+};
+
+/// The packed table an input section belongs to. GNU names a MinGW list entry with a priority
+/// `.ctors.NNNNN` (`.dtors.NNNNN`); the MinGW lists exist only when the image links MinGW's CRT.
+fn packedListIndex(coff: *Coff, name: []const u8) ?usize {
+    for (PackedList.section_names, &coff.packed_lists, 0..) |prefix, *list, index| {
+        if (list.section_si == .null or !std.mem.startsWith(u8, name, prefix)) continue;
+        const rest = name[prefix.len..];
+        if (rest.len == 0) return index;
+        if (rest[0] != '.' or rest.len == 1) return null;
+        for (rest[1..]) |char| if (!std.ascii.isDigit(char)) return null;
+        return index;
+    }
+    return null;
+}
+
+/// The object section of a packed table, made on first use.
+fn packedListSection(coff: *Coff, index: usize, alignment: Alignment, attributes: ObjectSectionAttributes) !Symbol.Index {
+    const name = try coff.getOrPutString(PackedList.section_names[index]);
+    const si = (try coff.objectSectionMapIndex(name, alignment, attributes)).symbol(coff);
+    coff.packed_lists[index].section_si = si;
+    return si;
+}
+
+/// Adds an input section to a packed table where GNU and Microsoft linkers place it: sorted
+/// by section name (`.ctors` before `.ctors.NNNNN`), each name's entries in load order.
+fn addPackedListEntry(coff: *Coff, list: *PackedList, name: String, opts: MappedFile.Node.AddOptions) !MappedFile.Node.Index {
+    const gpa = coff.base.comp.gpa;
+    const name_slice = name.toSlice(coff);
+    var insert_index = list.entries.items.len;
+    while (insert_index > 0) : (insert_index -= 1) {
+        const prev_name = list.entries.items[insert_index - 1].name.toSlice(coff);
+        if (std.mem.order(u8, prev_name, name_slice) != .gt) break;
+    }
+    const prev_ni: MappedFile.Node.Index.Optional = if (insert_index == 0)
+        list.head_ni
+    else
+        .wrap(list.entries.items[insert_index - 1].ni);
+    try list.entries.ensureUnusedCapacity(gpa, 1);
+    const ni = try list.section_si.node(coff).addHeaderChildAfter(&coff.mf, gpa, prev_ni, opts);
+    list.entries.insertAssumeCapacity(insert_index, .{ .name = name, .ni = ni });
+    return ni;
+}
+
 fn objectSectionParentName(coff: *Coff, name: []const u8) []const u8 {
     // In images we want to sort object sections into the final root section name.
     // Otherwise, we want to keep the full name so that this sort can occur correctly when
@@ -4660,11 +4724,12 @@ fn loadObject(
         num_included_symbols += section.num_symbols;
         num_included_relocs += section.header.number_of_relocations;
 
-        section.parent_si = (try coff.objectSectionMapIndex(
-            section.name,
-            .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1),
-            .fromFlags(section.header.flags),
-        )).symbol(coff);
+        const section_alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1);
+        const section_attributes: ObjectSectionAttributes = .fromFlags(section.header.flags);
+        section.parent_si = if (coff.packedListIndex(section_name)) |list_index|
+            try coff.packedListSection(list_index, section_alignment, section_attributes)
+        else
+            (try coff.objectSectionMapIndex(section.name, section_alignment, section_attributes)).symbol(coff);
     }
 
     try coff.nodes.ensureUnusedCapacity(gpa, num_included_sections);
@@ -4676,11 +4741,15 @@ fn loadObject(
         if (section.parent_si == .null) continue;
 
         const alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1);
-        const ni = try section.parent_si.node(coff).addFloatingChild(&coff.mf, gpa, .{
+        const add_options: MappedFile.Node.AddOptions = .{
             .size = alignment.forward(section.header.size_of_raw_data),
             .alignment = alignment,
             .moved = true,
-        });
+        };
+        const ni = if (coff.packedListIndex(section.name.toSlice(coff))) |list_index|
+            try coff.addPackedListEntry(&coff.packed_lists[list_index], section.name, add_options)
+        else
+            try section.parent_si.node(coff).addFloatingChild(&coff.mf, gpa, add_options);
         coff.nodes.appendAssumeCapacity(.{ .input_section = @fromBackingInt(@intCast(coff.input_sections.items.len)) });
 
         section.si = coff.addSymbolAssumeCapacity();

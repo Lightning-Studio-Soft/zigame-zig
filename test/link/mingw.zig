@@ -4,6 +4,7 @@ pub fn addCases(ctx: *LinkContext) void {
     addImportNameExportas(ctx);
     addWeakAliasNoArchiveLoad(ctx);
     addObjectSectionAlignment(ctx);
+    addCtorsDtorsPriority(ctx);
 
     if (ctx.includeTest("ctor-dtor")) |case| {
         if (!ctx.link_libc) return;
@@ -197,6 +198,60 @@ fn addObjectSectionAlignment(ctx: *LinkContext) void {
 
     const run = case.addRunArtifact(exe);
     run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+}
+
+fn addCtorsDtorsPriority(ctx: *LinkContext) void {
+    if (!ctx.link_libc) return;
+    const case = ctx.includeTest("ctors-dtors-priority") orelse return;
+
+    // GNU order: constructors by priority (`.ctors.NNNNN`), then the plain ones (`.ctors`);
+    // destructors the other way round. The last destructor reports what it saw:
+    // 42 when both orders hold, 1 for a wrong destructor order, 2 for a wrong constructor order.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\#include <stdlib.h>
+        \\static int order[3];
+        \\static int count;
+        \\static int constructors_in_order;
+        \\static void note(int id) {
+        \\    if (count < 3) order[count] = id;
+        \\    count++;
+        \\}
+        \\static int seen(int first, int second, int third) {
+        \\    return count == 3 && order[0] == first && order[1] == second && order[2] == third;
+        \\}
+        \\__attribute__((constructor(101))) static void construct_early(void) { note(1); }
+        \\__attribute__((constructor)) static void construct_plain(void) { note(2); }
+        \\__attribute__((constructor(60000))) static void construct_late(void) { note(3); }
+        \\void check_constructors(void) {
+        \\    constructors_in_order = seen(1, 3, 2);
+        \\    count = 0;
+        \\}
+        \\__attribute__((destructor)) static void destroy_plain(void) { note(2); }
+        \\__attribute__((destructor(60000))) static void destroy_late(void) { note(3); }
+        \\__attribute__((destructor(101))) static void destroy_early(void) {
+        \\    note(1);
+        \\    exit(!constructors_in_order ? 2 : seen(2, 3, 1) ? 42 : 1);
+        \\}
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\extern fn check_constructors() void;
+        \\pub fn main() void {
+        \\    check_constructors();
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 42 } });
 }
 
 const LinkContext = @import("../tests.zig").LinkContext;
