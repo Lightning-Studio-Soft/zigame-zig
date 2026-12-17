@@ -2251,9 +2251,11 @@ pub fn initBuiltins(coff: *Coff) !void {
 
     defer coff.flushSectionMerges() catch unreachable;
     if (coff.isImage() and target.isMinGW() and comp.config.link_libc) {
-        try coff.symbols.ensureUnusedCapacity(gpa, 8);
+        // Each list makes a pseudo-section, two object sections, its global and its end: five
+        // symbols and five nodes. Reserving them all keeps the pointers taken below valid.
+        try coff.symbols.ensureUnusedCapacity(gpa, 10);
         try coff.globals.ensureUnusedCapacity(gpa, 2);
-        try coff.nodes.ensureUnusedCapacity(gpa, 8);
+        try coff.nodes.ensureUnusedCapacity(gpa, 10);
         try coff.section_merges.ensureUnusedCapacity(gpa, 2);
 
         const lists: []const struct { global: []const u8, start: String, end: String } = &.{
@@ -2284,8 +2286,8 @@ pub fn initBuiltins(coff: *Coff) !void {
             // Additional nodes are used here, instead of just adding the sentinel
             // directly to the section data, since once input sections are added
             // as children, they would overwrite that data.
-            const start_sym = start_osmi.symbol(coff).get(coff);
             const list_len_si = try coff.globalSymbol(.{ .name = list.global, .type = .data });
+            const start_sym = start_osmi.symbol(coff).get(coff);
             const list_len_sym = list_len_si.get(coff);
             list_len_sym.setExtra(.{ .size = addr_info.size });
             list_len_sym.ni = .wrap(try start_sym.ni.unwrap().?.addHeaderChildAfter(&coff.mf, gpa, .none, .{
