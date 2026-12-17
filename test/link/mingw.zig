@@ -2,6 +2,7 @@ pub fn addCases(ctx: *LinkContext) void {
     // Before ctor-dtor, which returns from this function when there is no libc.
     addDrectveLongArgument(ctx);
     addImportNameExportas(ctx);
+    addWeakAliasNoArchiveLoad(ctx);
 
     if (ctx.includeTest("ctor-dtor")) |case| {
         if (!ctx.link_libc) return;
@@ -101,6 +102,53 @@ fn addImportNameExportas(ctx: *LinkContext) void {
         ,
     });
     exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 42 } });
+}
+
+fn addWeakAliasNoArchiveLoad(ctx: *LinkContext) void {
+    const case = ctx.includeTest("weak-alias-no-archive-load") orelse return;
+
+    // A weak definition is a weak external whose alias holds the definition. It never loads an
+    // archive member: here the member that also defines it would clash with `other_value`.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\__attribute__((weak)) int shared_value(void) { return 42; }
+        \\int obj_value(void) { return shared_value(); }
+        ,
+    });
+    const member = case.addObject(.{
+        .name = "member",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\__attribute__((weak)) int shared_value(void) { return 1; }
+        \\int other_value = 1;
+        ,
+    });
+    const lib = case.addLibrary(.static, .{
+        .name = "lib",
+        .use_llvm = true,
+        .use_lld = true,
+    });
+    lib.root_module.addObject(member);
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\extern fn obj_value() c_int;
+        \\export var other_value: c_int = 2;
+        \\pub fn main() u8 {
+        \\    return @intCast(obj_value());
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
+    exe.root_module.linkLibrary(lib);
 
     const run = case.addRunArtifact(exe);
     run.addCheck(.{ .expect_term = .{ .exited = 42 } });

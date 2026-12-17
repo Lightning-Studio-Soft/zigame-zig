@@ -6336,10 +6336,10 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
         const search_libs = switch (sym.flags.value_tag) {
             .weak_alias_si, .weak_alias_name => switch (sym.flags.weak_external_strat) {
                 .none => unreachable,
-                .no_library => false,
-                .library,
-                .alias,
-                => true,
+                // Like LLD, an alias never loads an archive member: a second member defining the
+                // same weak symbol (libc++abi's and libc++'s operator new) would collide.
+                .no_library, .alias => false,
+                .library => true,
                 .anti_dependency => return comp.link_diags.fail(
                     // TODO: Figure out what the purpose of this is
                     "TODO support anti_dependency weak external: {s}",
