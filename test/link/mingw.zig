@@ -1,6 +1,7 @@
 pub fn addCases(ctx: *LinkContext) void {
     // Before ctor-dtor, which returns from this function when there is no libc.
     addDrectveLongArgument(ctx);
+    addImportNameExportas(ctx);
 
     if (ctx.includeTest("ctor-dtor")) |case| {
         if (!ctx.link_libc) return;
@@ -64,6 +65,40 @@ fn addDrectveLongArgument(ctx: *LinkContext) void {
         .name = "test",
         .zig_source_bytes = "extern fn " ++ long_name ++ "() c_int;\n" ++
             "pub fn main() u8 {\n    return @intCast(" ++ long_name ++ "());\n}\n",
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 42 } });
+}
+
+fn addImportNameExportas(ctx: *LinkContext) void {
+    if (!ctx.link_libc) return;
+    const case = ctx.includeTest("import-name-exportas") orelse return;
+
+    // In Debug C, assert() calls _assert, whose MinGW wrapper imports a function the DLL
+    // exports under another name: an import header with the name type NAME_EXPORTAS.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\#include <assert.h>
+        \\int checked_value(int value) {
+        \\    assert(value == 7);
+        \\    return value * 6;
+        \\}
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\extern fn checked_value(value: c_int) c_int;
+        \\pub fn main() u8 {
+        \\    return @intCast(checked_value(7));
+        \\}
+        ,
     });
     exe.root_module.addObject(obj);
 

@@ -432,6 +432,8 @@ pub const InputArchive = struct {
             import: struct {
                 symbol_name: String,
                 lib_name: String,
+                // The name the DLL exports, set only when name_type is NAME_EXPORTAS
+                export_name: String.Optional,
                 // Either ordinal or hint, depending on value of name_type
                 import_ordinal_hint: u16,
                 type: std.coff.ImportType,
@@ -5273,6 +5275,13 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                 return diags.failParse(path, "invalid symbol name string in import header '{s}'", .{res.name});
             var lib_name = split.next() orelse
                 return diags.failParse(path, "invalid dll name string in import header '{s}' ('{s}')", .{ res.name, symbol_name });
+            // With NAME_EXPORTAS a third string is the name the DLL exports.
+            const export_name: ?[]const u8 = if (import_header.types.name_type == .NAME_EXPORTAS) name: {
+                const name = split.next() orelse "";
+                if (name.len == 0)
+                    return diags.failParse(path, "missing export name string in import header '{s}' ('{s}')", .{ res.name, symbol_name });
+                break :name name;
+            } else null;
 
             if (import_header.machine != expected_machine)
                 return diags.failParse(path, "machine mismatch in import header '{s}' ('{s}'): expected {t}, found {t}", .{
@@ -5299,11 +5308,12 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                 import_header.types.name_type,
             });
 
-            try coff.ensureManyUnusedStringCapacity(2, strings.len - ext.len);
+            try coff.ensureManyUnusedStringCapacity(3, strings.len - ext.len);
             member.content = .{
                 .import = .{
                     .symbol_name = coff.getOrPutStringAssumeCapacity(symbol_name),
                     .lib_name = coff.getOrPutStringAssumeCapacity(lib_name),
+                    .export_name = if (export_name) |name| coff.getOrPutStringAssumeCapacity(name).toOptional() else .none,
                     .import_ordinal_hint = import_header.hint,
                     .type = import_header.types.type,
                     .name_type = import_header.types.name_type,
@@ -6375,6 +6385,7 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                             .NAME,
                             .NAME_NOPREFIX,
                             .NAME_UNDECORATE,
+                            .NAME_EXPORTAS,
                             => |tag| {
                                 const symbol_name: []const u8 = import.symbol_name.toSlice(coff);
                                 const end_match = std.mem.endsWith(u8, name_slice, symbol_name);
@@ -6390,13 +6401,17 @@ fn flushGlobal(coff: *Coff, gmi: Node.GlobalMapIndex) !bool {
                                         },
                                     );
 
-                                const imp_name = if (tag == .NAME) import.symbol_name else undecorated: {
-                                    var imp_name = std.mem.trimStart(u8, symbol_name, "?@_");
-                                    if (tag == .NAME_UNDECORATE)
-                                        imp_name = std.mem.sliceTo(imp_name, '@');
+                                const imp_name = switch (tag) {
+                                    .NAME => import.symbol_name,
+                                    .NAME_EXPORTAS => import.export_name.unwrap().?,
+                                    else => undecorated: {
+                                        var imp_name = std.mem.trimStart(u8, symbol_name, "?@_");
+                                        if (tag == .NAME_UNDECORATE)
+                                            imp_name = std.mem.sliceTo(imp_name, '@');
 
-                                    try coff.ensureUnusedStringCapacity(imp_name.len);
-                                    break :undecorated coff.getOrPutStringAssumeCapacity(imp_name);
+                                        try coff.ensureUnusedStringCapacity(imp_name.len);
+                                        break :undecorated coff.getOrPutStringAssumeCapacity(imp_name);
+                                    },
                                 };
 
                                 break :name imp_name.toOptional();
