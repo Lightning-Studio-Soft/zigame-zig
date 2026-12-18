@@ -519,6 +519,71 @@ pub const Section = struct {
         }
     }
 
+    /// A link that is not updated again keeps no room inside the section: each unit and entry
+    /// grew a third ahead of its length, and one that moved left its old range behind. This
+    /// packs them in order once every header and trailer is written, then writes each unit's
+    /// length and trailer again. The relocations resolve after it, from the new offsets.
+    fn pack(sec: *Section, dwarf: *Dwarf, memory: []u8) (UpdateError || Writer.Error)!void {
+        const sec_off: usize = @intCast(sec.off(dwarf));
+        var end: u32 = 0;
+        var unit_oi = sec.first;
+        while (unit_oi.unwrap()) |unit| {
+            const unit_ptr = sec.getUnit(unit);
+            const unit_off: u32 = @intCast(sec.alignment.forward(end));
+            assert(unit_off <= unit_ptr.off);
+            std.mem.copyForwards(
+                u8,
+                memory[sec_off + unit_off ..][0..unit_ptr.header_len],
+                memory[sec_off + unit_ptr.off ..][0..unit_ptr.header_len],
+            );
+            var entries_end: u32 = 0;
+            var entry_oi = unit_ptr.first;
+            while (entry_oi.unwrap()) |entry| {
+                const entry_ptr = unit_ptr.getEntry(entry);
+                const entry_off: u32 = @intCast(sec.alignment.forward(entries_end));
+                const from = sec_off + unit_ptr.off + unit_ptr.header_len + entry_ptr.off;
+                const to = sec_off + unit_off + unit_ptr.header_len + entry_off;
+                assert(to <= from);
+                std.mem.copyForwards(u8, memory[to..][0..entry_ptr.len], memory[from..][0..entry_ptr.len]);
+                entry_ptr.off = entry_off;
+                entries_end = entry_off + entry_ptr.len;
+                entry_oi = entry_ptr.next;
+            }
+            unit_ptr.off = unit_off;
+            unit_ptr.len = unit_ptr.header_len + @as(u32, @intCast(sec.alignment.forward(entries_end))) + unit_ptr.trailer_len;
+            end = unit_off + unit_ptr.len;
+            unit_oi = unit_ptr.next;
+        }
+        sec.len = end;
+
+        var length_buf: [12]u8 = undefined;
+        const length = length_buf[0..dwarf.unitLengthBytes()];
+        unit_oi = sec.first;
+        while (unit_oi.unwrap()) |unit| {
+            const unit_ptr = sec.getUnit(unit);
+            var entry_oi = unit_ptr.first;
+            while (entry_oi.unwrap()) |entry| {
+                const entry_ptr = unit_ptr.getEntry(entry);
+                if (entry_ptr.next != .none) try entry_ptr.pad(unit_ptr, sec, dwarf);
+                entry_oi = entry_ptr.next;
+            }
+            // Every unit packed here starts with its length, as its header was written.
+            assert(unit_ptr.header_len >= length.len);
+            const unit_end = if (unit_ptr.next.unwrap()) |next_unit| sec.getUnit(next_unit).off else sec.len;
+            const unit_len = unit_end - unit_ptr.off - length.len;
+            switch (dwarf.format) {
+                .@"32" => dwarf.writeInt(length, unit_len),
+                .@"64" => {
+                    dwarf.writeInt(length[0..4], std.math.maxInt(u32));
+                    dwarf.writeInt(length[4..], unit_len);
+                },
+            }
+            @memcpy(memory[sec_off + unit_ptr.off ..][0..length.len], length);
+            try unit_ptr.writeTrailer(sec, dwarf);
+            unit_oi = unit_ptr.next;
+        }
+    }
+
     fn resolveRelocs(sec: *Section, dwarf: *Dwarf) RelocError!void {
         for (sec.units.items) |*unit| try unit.resolveRelocs(sec, dwarf);
     }
@@ -5086,6 +5151,16 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     assert(!dwarf.debug_loclists.section.dirty);
     assert(!dwarf.debug_rnglists.section.dirty);
     assert(!dwarf.debug_str.section.dirty);
+
+    // A COFF image linked once keeps no room in the sections whose units start with their
+    // length. (The string sections look a string up by its entry's offset, and have no room.)
+    if (!dwarf.incremental()) if (dwarf.bin_file.cast(.coff2)) |coff| if (coff.isImage()) {
+        const memory = coff.mf.memory_map.memory;
+        try dwarf.debug_aranges.section.pack(dwarf, memory);
+        try dwarf.debug_info.section.pack(dwarf, memory);
+        try dwarf.debug_line.section.pack(dwarf, memory);
+        try dwarf.debug_rnglists.section.pack(dwarf, memory);
+    };
 }
 
 pub fn resolveRelocs(dwarf: *Dwarf) RelocError!void {

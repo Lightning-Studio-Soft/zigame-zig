@@ -1768,7 +1768,7 @@ pub fn deinit(coff: *Coff) void {
     coff.* = undefined;
 }
 
-fn isImage(coff: *const Coff) bool {
+pub fn isImage(coff: *const Coff) bool {
     const comp = coff.base.comp;
     return switch (comp.config.output_mode) {
         .Exe => true,

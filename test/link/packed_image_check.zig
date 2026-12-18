@@ -1,6 +1,7 @@
 //! Fails when an image keeps room it does not use: a section whose raw data runs more than a page
-//! past its virtual size, a page of zeros in `.text`, or more than a page after the sections. (A
-//! section with no file offset, as `.bss` has, may still take its size in the file.)
+//! past its virtual size, a page of zeros in `.text`, `.debug_info` or `.debug_line`, or more than a
+//! page after the sections. (A section with no file offset, as `.bss` has, may still take its size
+//! in the file.)
 const std = @import("std");
 
 const page = 4096;
@@ -45,15 +46,19 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("section {s}: {d} bytes in the file for {d} in memory\n", .{ name, size_of_raw_data, virtual_size });
             failed = true;
         }
-        if (std.mem.eql(u8, name, ".text")) {
+        // Code, and the debug sections whose entries are packed, hold no page of zeros.
+        const dense = for ([_][]const u8{ ".text", ".debug_info", ".debug_line" }) |dense_name| {
+            if (std.mem.eql(u8, name, dense_name)) break true;
+        } else false;
+        if (dense) {
             var longest: usize = 0;
             var run: usize = 0;
-            for (image[pointer_to_raw_data..][0..size_of_raw_data]) |byte| {
+            for (image[pointer_to_raw_data..][0..@min(size_of_raw_data, virtual_size)]) |byte| {
                 run = if (byte == 0) run + 1 else 0;
                 longest = @max(longest, run);
             }
             if (longest >= page) {
-                std.debug.print("section .text: a run of {d} zero bytes\n", .{longest});
+                std.debug.print("section {s}: a run of {d} zero bytes\n", .{ name, longest });
                 failed = true;
             }
         }
