@@ -957,18 +957,28 @@ fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
 
 /// Reads the frame that `CodeGen.gen` sets up off the prologue as it is emitted: `push rbp`,
 /// `mov rbp, rsp` and `.cfi_def_cfa_register rbp`, then a push of each callee-saved register,
-/// which `.cfi_rel_offset` directives follow. The COFF linker turns it into the x64 Windows
-/// unwind tables (`.pdata` and `.xdata`), without which Windows cannot walk past the function:
-/// no stack traces, no structured exceptions and no SEH `longjmp` through it.
+/// which `.cfi_rel_offset` directives follow, then, with Windows x64's xmm6 to xmm15, an
+/// allocation below the pushes that a store of each of them fills, which directives follow too.
+/// The COFF linker turns it into the x64 Windows unwind tables (`.pdata` and `.xdata`), without
+/// which Windows cannot walk past the function: no stack traces, no structured exceptions and no
+/// SEH `longjmp` through it.
 const Prologue = struct {
-    state: enum { push_rbp, mov_rbp, def_cfa, pushes, saves, done, unknown } = .push_rbp,
+    state: enum { push_rbp, mov_rbp, def_cfa, pushes, saves, sse, sse_saves, done, unknown } = .push_rbp,
     /// The end of `mov rbp, rsp`.
     frame_end: u8 = 0,
     pushes: [16]Push = undefined,
     len: u8 = 0,
     saves: u8 = 0,
+    /// The allocation that holds the sse registers, and where it ends.
+    sse_area: u32 = 0,
+    sse_area_end: u8 = 0,
+    stores: [16]Store = undefined,
+    stores_len: u8 = 0,
+    sse_saves: u8 = 0,
 
     const Push = struct { reg: Register, end: u8 };
+    /// A store of an sse register at `rsp + disp`.
+    const Store = struct { reg: Register, disp: u32, end: u8 };
 
     fn inst(p: *Prologue, lowered: Instruction, start: u32, end: u32) void {
         switch (p.state) {
@@ -991,8 +1001,16 @@ const Prologue = struct {
                 }
                 p.pushes[p.len] = .{ .reg = reg, .end = @intCast(end) };
                 p.len += 1;
-            } else p.finish(),
-            .saves => p.finish(),
+            } else p.finishPushes(lowered, end),
+            .saves => p.finishPushes(lowered, end),
+            .sse => if (isStore(lowered)) |store| {
+                // Not one of the sse registers' stores: the allocation is the frame's own.
+                if (p.stores_len == p.stores.len or end > std.math.maxInt(u8) or store.disp >= p.sse_area)
+                    return p.finishSse();
+                p.stores[p.stores_len] = .{ .reg = store.reg, .disp = store.disp, .end = @intCast(end) };
+                p.stores_len += 1;
+            } else p.finishSse(),
+            .sse_saves => p.finishSse(),
             .done, .unknown => {},
         }
     }
@@ -1017,6 +1035,20 @@ const Prologue = struct {
                 p.saves += 1;
                 p.state = .saves;
             },
+            .sse, .sse_saves => {
+                if (lowered.encoding.mnemonic != .@".cfi_rel_offset") return p.finishSse();
+                // They follow the stores in order; `rsp` was `rbp` less the pushes and the area.
+                const off: i64 = ops[1].imm.signed;
+                const below: i64 = 8 * @as(i64, p.len) + p.sse_area;
+                if (p.sse_saves == p.stores_len or p.stores[p.sse_saves].reg != ops[0].reg or
+                    off != @as(i64, p.stores[p.sse_saves].disp) - below)
+                {
+                    p.state = .unknown;
+                    return;
+                }
+                p.sse_saves += 1;
+                p.state = .sse_saves;
+            },
         }
     }
 
@@ -1024,6 +1056,33 @@ const Prologue = struct {
         // Pushes no `.cfi_rel_offset` follows belong to the body: the frame saves no register.
         if (p.saves == 0) p.len = 0;
         p.state = if (p.saves == p.len) .done else .unknown;
+    }
+
+    /// An allocation right after the pushes holds the sse registers when directives follow
+    /// their stores; otherwise it is the frame's own.
+    fn finishPushes(p: *Prologue, lowered: Instruction, end: u32) void {
+        p.finish();
+        if (p.state != .done or end > std.math.maxInt(u8)) return;
+        const ops = lowered.ops;
+        if (lowered.encoding.mnemonic != .sub or ops[0] != .reg or ops[0].reg != .rsp or
+            ops[1] != .imm or ops[2] != .none) return;
+        const size = switch (ops[1].imm) {
+            .signed => |size| std.math.cast(u32, size) orelse return,
+            .unsigned => |size| std.math.cast(u32, size) orelse return,
+        };
+        p.sse_area = size;
+        p.sse_area_end = @intCast(end);
+        p.state = .sse;
+    }
+
+    fn finishSse(p: *Prologue) void {
+        if (p.sse_saves == 0) {
+            p.sse_area = 0;
+            p.stores_len = 0;
+            p.state = .done;
+            return;
+        }
+        p.state = if (p.sse_saves == p.stores_len) .done else .unknown;
     }
 
     fn isPush(lowered: Instruction) ?Register {
@@ -1035,27 +1094,59 @@ const Prologue = struct {
         return reg;
     }
 
+    fn isStore(lowered: Instruction) ?struct { reg: Register, disp: u32 } {
+        if (lowered.encoding.mnemonic != .movaps) return null;
+        const ops = lowered.ops;
+        if (ops[0] != .mem or ops[1] != .reg or ops[2] != .none or ops[0].mem != .sib) return null;
+        const sib = ops[0].mem.sib;
+        if (sib.base != .reg or sib.base.reg != .rsp or sib.scale_index.scale != 0 or
+            sib.disp < 0 or @mod(sib.disp, 16) != 0 or ops[1].reg.class() != .sse) return null;
+        return .{ .reg = ops[1].reg, .disp = @intCast(sib.disp) };
+    }
+
     /// The x64 Windows UNWIND_INFO of the frame, or null when the function did not set one up,
     /// as a naked function does not.
     fn unwindInfo(p: *Prologue) ?link.File.Coff2.X64UnwindInfo {
         switch (p.state) {
             .pushes, .saves => p.finish(),
+            .sse, .sse_saves => p.finishSse(),
             else => {},
         }
         if (p.state != .done) return null;
         // The unwinder restores the saved registers relative to the frame register, which it
-        // takes to be set up after the pushes, at `rsp + 16 * frame_offset`: rbp is that when
-        // the pushes are even, and with an odd count an 8-byte allocation, which the unwinder
-        // undoes and the code never makes, takes up the difference.
-        const frame_offset: u4 = @intCast((p.len + 1) / 2);
-        const prolog_end: u8 = if (p.len > 0) p.pushes[p.len - 1].end else p.frame_end;
+        // takes to be set up below the pushes and the sse registers, at `rsp + 16 *
+        // frame_offset`. rbp is that when they take a multiple of 16 bytes; otherwise, as the
+        // sse registers' area never leaves it, an 8-byte allocation that the unwinder undoes and
+        // the code never makes takes up the difference.
+        const below = 8 * @as(u32, p.len) + p.sse_area;
+        if (p.stores_len > 0 and (below % 16 != 0 or p.sse_area % 8 != 0)) return null;
+        const frame_size = std.mem.alignForward(u32, below, 16);
+        if (frame_size > 15 * 16) return null;
+        const prolog_end: u8 = if (p.stores_len > 0)
+            p.stores[p.stores_len - 1].end
+        else if (p.len > 0)
+            p.pushes[p.len - 1].end
+        else
+            p.frame_end;
         var info: link.File.Coff2.X64UnwindInfo = .{
             .size_of_prolog = prolog_end,
             .frame_register = @intCast(Register.rbp.enc()),
-            .frame_offset = frame_offset,
+            .frame_offset = @intCast(frame_size / 16),
         };
         info.add(prolog_end, .set_fpreg, 0);
-        if (p.len % 2 == 1) info.add(prolog_end, .alloc_small, 0);
+        if (p.stores_len > 0) {
+            var i = p.stores_len;
+            while (i > 0) {
+                i -= 1;
+                const store = p.stores[i];
+                // Where the register is, in 16 bytes up from the frame register's setting.
+                info.add2(store.end, .save_xmm128, @intCast(store.reg.enc()), @intCast(store.disp / 16));
+            }
+            if (p.sse_area <= 128)
+                info.add(p.sse_area_end, .alloc_small, @intCast(p.sse_area / 8 - 1))
+            else
+                info.add2(p.sse_area_end, .alloc_large, 0, @intCast(p.sse_area / 8));
+        } else if (below != frame_size) info.add(prolog_end, .alloc_small, 0);
         var i = p.len;
         while (i > 0) {
             i -= 1;

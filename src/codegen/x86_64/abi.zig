@@ -500,7 +500,9 @@ pub const SysV = struct {
 pub const Win64 = struct {
     /// Note that .rsp and .rbp also belong to this set, however, we never expect to use them
     /// for anything else but stack offset tracking therefore we exclude them from this set.
-    pub const callee_preserved_regs = [_]Register{ .rbx, .rsi, .rdi, .r12, .r13, .r14, .r15 };
+    /// Only the low 128 bits of xmm6 to xmm15 are kept: the prologue saves those, and a call
+    /// still spills a value held in them, as their upper halves are not kept.
+    pub const callee_preserved_regs = [_]Register{ .rbx, .rsi, .rdi, .r12, .r13, .r14, .r15 } ++ sse_avx_regs[6..].*;
     /// These registers need to be preserved (saved on the stack) and restored by the caller before
     /// the caller relinquishes control to a subroutine via call instruction (or similar).
     /// In other words, these registers are free to use by the callee.

@@ -3631,18 +3631,26 @@ pub const X64UnwindInfo = struct {
     /// In the order the unwinder reads them: the reverse of the prologue's.
     codes: [max_codes][2]u8 = undefined,
 
-    pub const max_codes = 20;
+    pub const max_codes = 32;
 
     pub const Op = enum(u4) {
         push_nonvol = 0,
         alloc_large = 1,
         alloc_small = 2,
         set_fpreg = 3,
+        save_xmm128 = 8,
     };
 
     /// `code_offset` is where in the prologue the operation ends.
     pub fn add(info: *X64UnwindInfo, code_offset: u8, op: Op, op_info: u4) void {
         info.codes[info.count] = .{ code_offset, @as(u8, @backingInt(op)) | @as(u8, op_info) << 4 };
+        info.count += 1;
+    }
+
+    /// An operation that takes a second slot: an allocation's size, or where it saved a register.
+    pub fn add2(info: *X64UnwindInfo, code_offset: u8, op: Op, op_info: u4, slot: u16) void {
+        info.add(code_offset, op, op_info);
+        info.codes[info.count] = @bitCast(std.mem.nativeToLittle(u16, slot));
         info.count += 1;
     }
 

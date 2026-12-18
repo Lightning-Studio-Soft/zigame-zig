@@ -6,6 +6,7 @@ pub fn addCases(ctx: *LinkContext) void {
             addUnwindCFrames(ctx);
             addUnwindLongjmp(ctx);
         }
+        addCalleeSavedXmm(ctx);
         addStackTraceLines(ctx);
     }
 
@@ -268,6 +269,127 @@ fn addUnwindCFrames(ctx: *LinkContext) void {
         \\
         \\pub fn main() u8 {
         \\    return if (callWithKnownRegisters(@frameAddress())) 0 else 1;
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+}
+
+fn addCalleeSavedXmm(ctx: *LinkContext) void {
+    const case = ctx.includeTest("callee-saved-xmm") orelse return;
+
+    // Windows x64 functions keep xmm6 to xmm15 for their callers. Here a C function holds known
+    // values in them across calls to Zig callbacks that write over them.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\#define SET(n) \
+        \\    "movq $" #n "1, %%rcx\n\tmovq %%rcx, %%xmm" #n "\n\t" \
+        \\    "movq $" #n "2, %%rcx\n\tmovq %%rcx, %%xmm0\n\tpunpcklqdq %%xmm0, %%xmm" #n "\n\t"
+        \\#define CHECK(n) \
+        \\    "movq %%xmm" #n ", %%rcx\n\tcmpq $" #n "1, %%rcx\n\tjne 1f\n\t" \
+        \\    "pshufd $0x4e, %%xmm" #n ", %%xmm0\n\tmovq %%xmm0, %%rcx\n\tcmpq $" #n "2, %%rcx\n\tje 2f\n" \
+        \\    "1:\n\torl $(1 << (" #n " - 6)), %%eax\n" \
+        \\    "2:\n\t"
+        \\/* Calls `callback` with known values in xmm6 to xmm15, and returns a bit for each of them
+        \\   the call did not keep. */
+        \\int c_keep_xmm(void (*callback)(void)) {
+        \\    int changed;
+        \\    __asm__ volatile(
+        \\        SET(6) SET(7) SET(8) SET(9) SET(10) SET(11) SET(12) SET(13) SET(14) SET(15)
+        \\        "movq %%rsp, %%rbx\n\tandq $-16, %%rsp\n\tsubq $32, %%rsp\n\t"
+        \\        "callq *%[callback]\n\t"
+        \\        "movq %%rbx, %%rsp\n\txorl %%eax, %%eax\n\t"
+        \\        CHECK(6) CHECK(7) CHECK(8) CHECK(9) CHECK(10) CHECK(11) CHECK(12) CHECK(13) CHECK(14) CHECK(15)
+        \\        : "=&a"(changed)
+        \\        : [callback] "r"(callback)
+        \\        : "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
+        \\          "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
+        \\          "xmm15", "memory", "cc");
+        \\    return changed;
+        \\}
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\const windows = @import("std").os.windows;
+        \\extern "ntdll" fn RtlCaptureContext(context: *windows.CONTEXT) callconv(.winapi) void;
+        \\extern "ntdll" fn RtlLookupFunctionEntry(pc: usize, image_base: *usize, history: ?*anyopaque) callconv(.winapi) ?*windows.RUNTIME_FUNCTION;
+        \\extern "ntdll" fn RtlVirtualUnwind(
+        \\    handler_type: u32,
+        \\    image_base: usize,
+        \\    pc: usize,
+        \\    entry: *windows.RUNTIME_FUNCTION,
+        \\    context: *windows.CONTEXT,
+        \\    handler_data: *?*anyopaque,
+        \\    establisher_frame: *usize,
+        \\    context_pointers: ?*anyopaque,
+        \\) callconv(.winapi) ?*anyopaque;
+        \\extern fn c_keep_xmm(callback: *const fn () callconv(.c) void) c_int;
+        \\
+        \\/// Writes over xmm6 to xmm15, which a Windows x64 function keeps for its caller.
+        \\inline fn writeXmm() void {
+        \\    asm volatile (
+        \\        \\ xorps %%xmm6, %%xmm6
+        \\        \\ xorps %%xmm7, %%xmm7
+        \\        \\ xorps %%xmm8, %%xmm8
+        \\        \\ xorps %%xmm9, %%xmm9
+        \\        \\ xorps %%xmm10, %%xmm10
+        \\        \\ xorps %%xmm11, %%xmm11
+        \\        \\ xorps %%xmm12, %%xmm12
+        \\        \\ xorps %%xmm13, %%xmm13
+        \\        \\ xorps %%xmm14, %%xmm14
+        \\        \\ xorps %%xmm15, %%xmm15
+        \\        ::: .{
+        \\            .xmm6 = true, .xmm7 = true, .xmm8 = true, .xmm9 = true, .xmm10 = true,
+        \\            .xmm11 = true, .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true,
+        \\        });
+        \\}
+        \\
+        \\fn writes() callconv(.c) void {
+        \\    writeXmm();
+        \\}
+        \\
+        \\/// Zig's own calling convention keeps no float register, so a C callback that calls Zig code
+        \\/// keeps them itself.
+        \\fn callsZig() callconv(.c) void {
+        \\    usesFloats();
+        \\}
+        \\
+        \\noinline fn usesFloats() void {
+        \\    writeXmm();
+        \\}
+        \\
+        \\var unwound_ok = false;
+        \\
+        \\/// Unwinding a frame restores the registers it saved.
+        \\fn unwinds() callconv(.c) void {
+        \\    writeXmm();
+        \\    var context: windows.CONTEXT = undefined;
+        \\    RtlCaptureContext(&context);
+        \\    var image_base: usize = 0;
+        \\    const entry = RtlLookupFunctionEntry(context.Rip, &image_base, null) orelse return;
+        \\    var handler_data: ?*anyopaque = null;
+        \\    var establisher_frame: usize = 0;
+        \\    _ = RtlVirtualUnwind(0, image_base, context.Rip, entry, &context, &handler_data, &establisher_frame, null);
+        \\    const xmm: *const [16]windows.M128A = @ptrCast(&context.DUMMYUNIONNAME.DUMMYSTRUCTNAME.Xmm0);
+        \\    unwound_ok = true;
+        \\    for (xmm[6..], 6..) |reg, n| unwound_ok = unwound_ok and
+        \\        reg.Low == n * 10 + 1 and @as(u64, @bitCast(reg.High)) == n * 10 + 2;
+        \\}
+        \\
+        \\pub fn main() u8 {
+        \\    if (c_keep_xmm(&writes) != 0) return 1;
+        \\    if (c_keep_xmm(&callsZig) != 0) return 2;
+        \\    if (c_keep_xmm(&unwinds) != 0) return 3;
+        \\    return if (unwound_ok) 0 else 4;
         \\}
         ,
     });

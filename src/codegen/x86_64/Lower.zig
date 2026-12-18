@@ -21,7 +21,7 @@ const max_result_insts = @max(
     pseudo_probe_adjust_setup_insts,
     pseudo_probe_adjust_loop_insts,
     abi.zigcc.callee_preserved_regs.len * 2, // push_regs/pop_regs
-    abi.Win64.callee_preserved_regs.len * 2, // push_regs/pop_regs
+    abi.Win64.callee_preserved_regs.len * 2 + 1, // push_regs/pop_regs, and the sse area
     abi.SysV.callee_preserved_regs.len * 2, // push_regs/pop_regs
 );
 const max_result_relocs = @max(
@@ -624,31 +624,22 @@ fn generic(lower: *Lower, inst: Mir.Inst) Error!void {
 
 fn pushPopRegList(lower: *Lower, comptime mnemonic: Mnemonic, inst: Mir.Inst) Error!void {
     const callee_preserved_regs = abi.getCalleePreservedRegs(lower.cc);
-    var off: i32 = switch (mnemonic) {
-        .push => 0,
-        .pop => undefined,
-        else => unreachable,
-    };
-    {
-        var it = inst.data.reg_list.iterator(.{ .direction = switch (mnemonic) {
-            .push => .reverse,
-            .pop => .forward,
-            else => unreachable,
-        } });
-        while (it.next()) |i| {
-            try lower.encode(.none, mnemonic, &.{.{
-                .reg = callee_preserved_regs[i],
-            }});
-            switch (mnemonic) {
-                .push => off -= 8,
-                .pop => {},
-                else => unreachable,
-            }
-        }
-    }
+    const reg_list = inst.data.reg_list;
+    // The sse registers (Windows x64's xmm6 to xmm15) cannot be pushed: their low 128 bits are
+    // stored below the pushes, in an area that starts 16-byte aligned.
+    const sse = reg_list.sseRegs(callee_preserved_regs);
+    var pushed = reg_list;
+    pushed.bitset.mask &= ~sse.mask;
+    const sse_area = Mir.RegisterList.sseArea(pushed.count(), @popCount(sse.mask));
     switch (mnemonic) {
         .push => {
-            var it = inst.data.reg_list.iterator(.{});
+            var off: i32 = 0;
+            var rev = pushed.iterator(.{ .direction = .reverse });
+            while (rev.next()) |i| {
+                try lower.encode(.none, .push, &.{.{ .reg = callee_preserved_regs[i] }});
+                off -= 8;
+            }
+            var it = pushed.iterator(.{});
             while (it.next()) |i| {
                 try lower.encode(.directive, .@".cfi_rel_offset", &.{
                     .{ .reg = callee_preserved_regs[i] },
@@ -657,9 +648,45 @@ fn pushPopRegList(lower: *Lower, comptime mnemonic: Mnemonic, inst: Mir.Inst) Er
                 off += 8;
             }
             assert(off == 0);
+            if (sse_area == 0) return;
+            try lower.encode(.none, .sub, &.{ .{ .reg = .rsp }, .{ .imm = .s(sse_area) } });
+            var slot: i32 = 0;
+            it = sse.iterator(.{});
+            while (it.next()) |i| {
+                try lower.encode(.none, .movaps, &.{
+                    .{ .mem = Memory.initSib(.xword, .{ .base = .{ .reg = .rsp }, .disp = slot }) },
+                    .{ .reg = callee_preserved_regs[i].to128() },
+                });
+                slot += 16;
+            }
+            off = -pushed.size(lower.target) - sse_area;
+            it = sse.iterator(.{});
+            while (it.next()) |i| {
+                try lower.encode(.directive, .@".cfi_rel_offset", &.{
+                    .{ .reg = callee_preserved_regs[i].to128() },
+                    .{ .imm = .s(off) },
+                });
+                off += 16;
+            }
         },
-        .pop => {},
-        else => unreachable,
+        .pop => {
+            // The epilogue has moved the stack pointer to the start of the area.
+            if (sse_area > 0) {
+                var slot: i32 = 0;
+                var it = sse.iterator(.{});
+                while (it.next()) |i| {
+                    try lower.encode(.none, .movaps, &.{
+                        .{ .reg = callee_preserved_regs[i].to128() },
+                        .{ .mem = Memory.initSib(.xword, .{ .base = .{ .reg = .rsp }, .disp = slot }) },
+                    });
+                    slot += 16;
+                }
+                try lower.encode(.none, .add, &.{ .{ .reg = .rsp }, .{ .imm = .s(sse_area) } });
+            }
+            var it = pushed.iterator(.{});
+            while (it.next()) |i| try lower.encode(.none, .pop, &.{.{ .reg = callee_preserved_regs[i] }});
+        },
+        else => comptime unreachable,
     }
 }
 

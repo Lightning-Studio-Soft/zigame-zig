@@ -1814,6 +1814,29 @@ pub const RegisterList = struct {
             .x86_64 => 8,
         }));
     }
+
+    /// The bytes below the frame pointer that the prologue saves the registers in: a push of each
+    /// general-purpose register, then the `sseArea` (with Windows x64's xmm6 to xmm15).
+    pub fn saveSize(self: Self, registers: []const Register, target: *const std.Target) i32 {
+        const sse = self.sseRegs(registers);
+        var pushed = self;
+        pushed.bitset.mask &= ~sse.mask;
+        return pushed.size(target) + sseArea(pushed.count(), @popCount(sse.mask));
+    }
+
+    /// The sse registers in the list, which cannot be pushed.
+    pub fn sseRegs(self: Self, registers: []const Register) BitSet {
+        var sse: BitSet = .empty;
+        var it = self.iterator(.{});
+        while (it.next()) |i| if (registers[i].isClass(.sse)) sse.set(i);
+        return sse;
+    }
+
+    /// The prologue stores the low 128 bits of each saved sse register below its pushes, in an
+    /// area that starts 16-byte aligned with the frame pointer.
+    pub fn sseArea(pushes: i32, sse_count: i32) i32 {
+        return if (sse_count == 0) 0 else 16 * sse_count + 8 * @mod(pushes, 2);
+    }
 };
 
 pub const NullTerminatedString = enum(u32) {

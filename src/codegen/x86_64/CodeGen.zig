@@ -2252,7 +2252,10 @@ fn gen(
             }
         }
         if (epilogue) |e| if (need_frame_align or need_stack_adjust) {
-            self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.save_reg_list.size(self.target)) {
+            self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.save_reg_list.saveSize(
+                abi.getCalleePreservedRegs(fn_info.cc),
+                self.target,
+            )) {
                 0 => .{
                     .tag = .mov,
                     .ops = .rr,
@@ -174036,7 +174039,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     const stack_frame_align_offset = if (need_align_stack)
         0
     else
-        save_reg_list.size(self.target) + frame_offset[@backingInt(FrameIndex.args_frame)];
+        save_reg_list.saveSize(callee_preserved_regs, self.target) + frame_offset[@backingInt(FrameIndex.args_frame)];
 
     var rsp_offset: i32 = 0;
     self.setFrameLoc(.call_frame, .rsp, &rsp_offset, true);
@@ -174335,8 +174338,14 @@ pub fn spillEflagsIfOccupied(self: *CodeGen) !void {
 
 pub fn spillCallerPreservedRegs(self: *CodeGen, cc: std.lang.CallingConvention.Tag, ignore_reg: Register) !void {
     switch (cc) {
-        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg) try self.register_manager.getKnownReg(reg, null),
+        inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
+            if (reg == ignore_reg) break :skip;
+            // A Windows x64 callee keeps the low halves of xmm6 to xmm15: the call spills a
+            // value held in them, but a free one need not be saved by the caller's prologue.
+            const kept_low = comptime reg.isClass(.sse) and reg.enc() >= 6;
+            if (tag == .x86_64_win and kept_low and self.register_manager.isKnownRegFree(reg)) break :skip;
+            try self.register_manager.getKnownReg(reg, null);
+        },
         else => unreachable,
     }
 }
