@@ -42,6 +42,9 @@
         .pkg_import = .{
             .path = "pkg_import",
         },
+        .mixed_optimize = .{
+            .path = "mixed_optimize",
+        },
         .glibc_compat = .{
             .path = "glibc_compat",
         },

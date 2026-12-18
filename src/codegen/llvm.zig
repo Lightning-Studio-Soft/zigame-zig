@@ -80,6 +80,30 @@ fn codeModel(model: std.lang.CodeModel, target: *const std.Target) CodeModel {
     };
 }
 
+/// The mode LLVM's IR pipeline optimizes for: the root module's, unless the root module is Debug
+/// and another module asks for an optimized mode. The object then runs that mode's IR pipeline, and
+/// every function of a Debug module is `optnone` and `noinline` (`keepsDebugCode`), so its IR stays
+/// as a Debug build emits it, safety checks included. Code generation stays at O0 for the whole
+/// object.
+pub fn pipelineMode(zcu: *const Zcu) std.lang.Optimize {
+    if (zcu.comp.root_mod.optimize_mode != .debug) return zcu.comp.root_mod.optimize_mode;
+    var mode: std.lang.Optimize = .debug;
+    for (zcu.module_roots.keys()) |mod| switch (mod.optimize_mode) {
+        .debug => {},
+        .small => if (mode == .debug) {
+            mode = .small;
+        },
+        .safe, .fast => mode = .fast,
+    };
+    return mode;
+}
+
+/// Whether a function of `owner_mod` must keep a Debug build's code in an optimized pipeline.
+fn keepsDebugCode(zcu: *const Zcu, owner_mod: *const Module) bool {
+    return owner_mod.optimize_mode == .debug and zcu.comp.root_mod.optimize_mode == .debug and
+        pipelineMode(zcu) != .debug;
+}
+
 pub const Object = struct {
     gpa: Allocator,
     builder: Builder,
@@ -583,9 +607,10 @@ pub const Object = struct {
             return diags.fail("LLVM failed to parse '{s}': {s}", .{ target_triple_sentinel, error_message });
         }
 
-        const optimize_mode = comp.root_mod.optimize_mode;
-
-        const opt_level: bindings.CodeGenOptLevel = if (optimize_mode == .debug)
+        // Code generation follows the root module even when another module's functions run an
+        // optimized pipeline: the optimizing code generator's passes do not all skip a Debug
+        // module's `optnone` functions, and O0 code generation serves both.
+        const opt_level: bindings.CodeGenOptLevel = if (comp.root_mod.optimize_mode == .debug)
             .None
         else
             .Aggressive;
@@ -784,7 +809,11 @@ pub const Object = struct {
         } else null, .fromIntern(fn_info, ip));
 
         const func_analysis = func.analysisUnordered(ip);
-        if (func_analysis.is_noinline) {
+        const keep_debug_code = keepsDebugCode(zcu, owner_mod);
+        if (keep_debug_code) {
+            try attributes.addFnAttr(.@"noinline", &o.builder);
+            try attributes.addFnAttr(.optnone, &o.builder);
+        } else if (func_analysis.is_noinline) {
             try attributes.addFnAttr(.@"noinline", &o.builder);
         } else {
             _ = try attributes.removeFnAttr(.@"noinline");

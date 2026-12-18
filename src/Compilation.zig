@@ -3276,8 +3276,8 @@ fn flush(comp: *Compilation, arena: Allocator) (Io.Cancelable || Allocator.Error
                     break :p try p.toStringZ(arena);
                 },
 
-                .is_debug = comp.root_mod.optimize_mode == .debug,
-                .is_small = comp.root_mod.optimize_mode == .small,
+                .is_debug = @import("codegen/llvm.zig").pipelineMode(zcu) == .debug,
+                .is_small = @import("codegen/llvm.zig").pipelineMode(zcu) == .small,
                 .time_report = if (comp.time_report) |*p| p else null,
                 .sanitize_thread = comp.config.any_sanitize_thread,
                 .fuzz = comp.config.any_fuzz,

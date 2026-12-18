@@ -294,6 +294,18 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     StandardInstrumentations std_instrumentations(llvm_module.getContext(), false);
     std_instrumentations.registerCallbacks(instr_callbacks);
 
+    // A Debug module's functions are `optnone` in an optimized pipeline. Function passes skip
+    // them, but these module passes rewrite every function's body: keep that code as emitted,
+    // which X86's fast instruction selector expects.
+    const bool keeps_optnone_code = !options->is_debug &&
+        std::any_of(llvm_module.begin(), llvm_module.end(), [](const Function &f) { return f.hasOptNone(); });
+    if (keeps_optnone_code) {
+        instr_callbacks.registerShouldRunOptionalPassCallback([](StringRef pass, Any) {
+            return pass != "IPSCCPPass" && pass != "GlobalOptPass" &&
+                pass != "DeadArgumentEliminationPass" && pass != "MergeFunctionsPass";
+        });
+    }
+
     std::optional<PGOOptions> opt_pgo_options = {};
     PassBuilder pass_builder(&target_machine, pipeline_opts,
                              opt_pgo_options, &instr_callbacks);
