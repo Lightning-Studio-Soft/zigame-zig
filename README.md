@@ -22,6 +22,9 @@
   has made its own is dropped.
 - [`zigame/build-windows.sh`](zigame/build-windows.sh) builds the x86_64-windows compiler from
   this tree, on Linux, with the LLVM dev kit it downloads from ziglang.org and checks.
+- An `.exe` that Zig's own backend builds carries its debug info as DWARF sections, as MinGW's do,
+  and no `.pdb`: `std.debug`'s stack traces and `llvm-symbolizer` read it; a debugger that reads
+  only PDBs sees no symbols. One change is in `lib/`, so use this tree's `lib` with its compiler.
 
 Pass `-Dversion-string=0.17.0-dev.1963+e00c6c439` to every `zig build` in this tree, the tests
 included. Zig takes its version from `git describe`, which finds the `upstream-…` tag and fails,

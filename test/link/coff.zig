@@ -1,9 +1,12 @@
 pub fn addCases(ctx: *LinkContext) void {
-    // The unwind tests build on the frame layout of the self-hosted backend.
-    if (ctx.target.result.cpu.arch == .x86_64 and !ctx.use_llvm) {
-        addUnwindZigFrames(ctx);
-        addUnwindCFrames(ctx);
-        addUnwindLongjmp(ctx);
+    if (ctx.target.result.cpu.arch == .x86_64) {
+        // The unwind tests build on the frame layout of the self-hosted backend.
+        if (!ctx.use_llvm) {
+            addUnwindZigFrames(ctx);
+            addUnwindCFrames(ctx);
+            addUnwindLongjmp(ctx);
+        }
+        addStackTraceLines(ctx);
     }
 
     if (ctx.includeTest("many-long-section-names")) |case| {
@@ -316,6 +319,30 @@ fn addUnwindLongjmp(ctx: *LinkContext) void {
     exe.root_module.addObject(obj);
 
     const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+}
+
+fn addStackTraceLines(ctx: *LinkContext) void {
+    const case = ctx.includeTest("stack-trace-lines") orelse return;
+
+    // `std.debug` names each frame's file and line from the image's debug info.
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\const std = @import("std");
+        \\noinline fn printTrace() void {
+        \\    std.debug.dumpCurrentStackTrace(.{});
+        \\}
+        \\pub fn main() void {
+        \\    printTrace();
+        \\}
+        ,
+    });
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_stderr_match = "test.zig:3:" });
+    run.addCheck(.{ .expect_stderr_match = " in printTrace (" });
+    run.addCheck(.{ .expect_stderr_match = "test.zig:6:" });
     run.addCheck(.{ .expect_term = .{ .exited = 0 } });
 }
 

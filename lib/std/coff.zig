@@ -1061,6 +1061,8 @@ pub const Coff = struct {
         if (@backingInt(IMAGE.DIRECTORY_ENTRY.DEBUG) >= data_dirs.len) return null;
 
         const debug_dir = data_dirs[@backingInt(IMAGE.DIRECTORY_ENTRY.DEBUG)];
+        // An image with no debug directory, as MinGW's linkers write one with DWARF, names no PDB.
+        if (debug_dir.size == 0) return null;
         var reader: std.Io.Reader = .fixed(self.data);
 
         if (self.is_loaded) {

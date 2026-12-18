@@ -59,7 +59,7 @@ pub const UpdateError = error{
     Io.File.ReadPositionalError ||
     Io.File.WritePositionalError;
 
-pub const RelocError = Io.File.PWriteError;
+pub const RelocError = Io.File.WritePositionalError;
 
 pub const AddressSize = enum(u8) {
     @"32" = 4,
@@ -162,7 +162,7 @@ const DebugInfo = struct {
         const entry_ptr = unit_ptr.getEntry(entry);
         if (entry_ptr.len < AbbrevCode.decl_bytes) return .null;
         var abbrev_code_buf: [AbbrevCode.decl_bytes]u8 = undefined;
-        if (try dwarf.getFile().?.readPositionalAll(
+        if (try dwarf.readPositionalAll(
             io,
             &abbrev_code_buf,
             debug_info.section.off(dwarf) + unit_ptr.off + unit_ptr.header_len + entry_ptr.off,
@@ -341,6 +341,8 @@ pub const Section = struct {
             else
                 macho_file.sections.items(.header)[sec.index];
             return header.offset;
+        } else if (dwarf.bin_file.cast(.coff2)) |coff| {
+            return coff.dwarfSectionOffset(sec.index);
         } else unreachable;
     }
 
@@ -479,6 +481,9 @@ pub const Section = struct {
                 break :header &macho_file.sections.items(.header)[sec.index];
             };
             sec.len = header.size;
+        } else if (dwarf.bin_file.cast(.coff2)) |coff| {
+            try coff.resizeDwarfSection(sec.index, len);
+            sec.len = len;
         }
     }
 
@@ -506,6 +511,11 @@ pub const Section = struct {
                 &macho_file.sections.items(.header)[sec.index];
             header.offset += @intCast(len);
             header.size -= len;
+        } else if (dwarf.bin_file.cast(.coff2)) |coff| {
+            // A section's start is fixed in a COFF image, so the units move down to it.
+            const memory = coff.mf.memory_map.memory;
+            const sec_off: usize = @intCast(sec.off(dwarf));
+            std.mem.copyForwards(u8, memory[sec_off..][0..@intCast(sec.len)], memory[sec_off + len ..][0..@intCast(sec.len)]);
         }
     }
 
@@ -645,8 +655,7 @@ const Unit = struct {
         if (unit.off == new_off) return;
         const comp = dwarf.bin_file.comp;
         const io = comp.io;
-        const file = dwarf.getFile().?;
-        try link.File.copyRangeAll2(io, file, file, sec.off(dwarf) + unit.off, sec.off(dwarf) + new_off, unit.len);
+        try dwarf.copyRangeAll(io, sec.off(dwarf) + unit.off, sec.off(dwarf) + new_off, unit.len);
         unit.off = new_off;
     }
 
@@ -678,7 +687,7 @@ const Unit = struct {
         assert(contents.len == unit.header_len);
         const comp = dwarf.bin_file.comp;
         const io = comp.io;
-        try dwarf.getFile().?.writePositionalAll(io, contents, sec.off(dwarf) + unit.off);
+        try dwarf.writePositionalAll(io, contents, sec.off(dwarf) + unit.off);
     }
 
     fn writeTrailer(unit: *Unit, sec: *Section, dwarf: *Dwarf) UpdateError!void {
@@ -713,7 +722,7 @@ const Unit = struct {
             assert(fw.end == extended_op_bytes + op_len_bytes);
             fw.writeByte(DW.LNE.padding) catch unreachable;
             assert(fw.end >= unit.trailer_len and fw.end <= len);
-            return dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + start);
+            return dwarf.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + start);
         }
         var trailer_aw: Writer.Allocating = try .initCapacity(dwarf.gpa, len);
         defer trailer_aw.deinit();
@@ -773,7 +782,7 @@ const Unit = struct {
         assert(tw.end == unit.trailer_len);
         tw.splatByteAll(fill_byte, len - unit.trailer_len) catch unreachable;
         assert(tw.end == len);
-        try dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
+        try dwarf.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
     }
 
     fn resolveRelocs(unit: *Unit, sec: *Section, dwarf: *Dwarf) RelocError!void {
@@ -870,11 +879,11 @@ const Entry = struct {
             var unit_len_buf: [8]u8 = undefined;
             const unit_len_bytes = unit_len_buf[0..dwarf.sectionOffsetBytes()];
             dwarf.writeInt(unit_len_bytes, len - dwarf.unitLengthBytes());
-            try dwarf.getFile().?.writePositionalAll(io, unit_len_bytes, sec.off(dwarf) + unit.off + unit.header_len + entry.off);
+            try dwarf.writePositionalAll(io, unit_len_bytes, sec.off(dwarf) + unit.off + unit.header_len + entry.off);
             const buf = try dwarf.gpa.alloc(u8, len - entry.len);
             defer dwarf.gpa.free(buf);
             @memset(buf, DW.CFA.nop);
-            try dwarf.getFile().?.writePositionalAll(io, buf, sec.off(dwarf) + unit.off + unit.header_len + start);
+            try dwarf.writePositionalAll(io, buf, sec.off(dwarf) + unit.off + unit.header_len + start);
             return;
         }
         const len = unit.getEntry(entry.next.unwrap() orelse return).off - start;
@@ -933,7 +942,7 @@ const Entry = struct {
             },
         } else assert(!sec.pad_entries_to_ideal and len == 0);
         assert(fw.end <= len);
-        try dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + unit.off + unit.header_len + start);
+        try dwarf.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + unit.off + unit.header_len + start);
     }
 
     fn resize(
@@ -978,11 +987,11 @@ const Entry = struct {
         assert(contents.len == entry_ptr.len);
         const comp = dwarf.bin_file.comp;
         const io = comp.io;
-        try dwarf.getFile().?.writePositionalAll(io, contents, sec.off(dwarf) + unit.off + unit.header_len + entry_ptr.off);
+        try dwarf.writePositionalAll(io, contents, sec.off(dwarf) + unit.off + unit.header_len + entry_ptr.off);
         if (false) {
             const buf = try dwarf.gpa.alloc(u8, sec.len);
             defer dwarf.gpa.free(buf);
-            _ = try dwarf.getFile().?.readPositionalAll(io, buf, sec.off(dwarf));
+            _ = try dwarf.readPositionalAll(io, buf, sec.off(dwarf));
             log.info("Section{{ .first = {}, .last = {}, .off = 0x{x}, .len = 0x{x} }}", .{
                 @backingInt(sec.first),
                 @backingInt(sec.last),
@@ -1054,7 +1063,10 @@ const Entry = struct {
         for (entry.cross_entry_relocs.items) |reloc| {
             try dwarf.resolveReloc(
                 entry_off + reloc.source_off,
-                unit.off + unit.header_len + unit.getEntry(reloc.target_entry).assertNonEmpty(unit, sec, dwarf).off + reloc.target_off,
+                unit.off + (if (reloc.target_entry.unwrap()) |target_entry|
+                    unit.header_len + unit.getEntry(target_entry).assertNonEmpty(unit, sec, dwarf).off
+                else
+                    0) + reloc.target_off,
                 dwarf.sectionOffsetBytes(),
             );
         }
@@ -1083,14 +1095,14 @@ const Entry = struct {
                 dwarf.sectionOffsetBytes(),
             );
         }
-        if (sec == &dwarf.debug_frame.section) switch (DebugFrame.format(dwarf)) {
+        if (sec == &dwarf.debug_frame.section) switch (dwarf.debug_frame.header.format) {
             .none, .debug_frame => {},
             .eh_frame => return if (dwarf.bin_file.cast(.elf)) |elf_file| {
                 const zo = elf_file.zigObjectPtr().?;
                 const shndx = zo.symbol(sec.index).atom(elf_file).?.output_section_index;
-                const entry_addr: i64 = @intCast(entry_off - sec.off(dwarf) + elf_file.shdrs.items[shndx].sh_addr);
+                const entry_addr: i64 = @intCast(entry_off - sec.off(dwarf) + elf_file.sections.items(.shdr)[shndx].sh_addr);
                 for (entry.external_relocs.items) |reloc| {
-                    const symbol = zo.symbol(reloc.target_sym);
+                    const symbol = zo.symbol(@backingInt(reloc.target_sym));
                     try dwarf.resolveReloc(
                         entry_off + reloc.source_off,
                         @bitCast((symbol.address(.{}, elf_file) + @as(i64, @intCast(reloc.target_off))) -
@@ -1103,7 +1115,7 @@ const Entry = struct {
         if (dwarf.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             for (entry.external_relocs.items) |reloc| {
-                const symbol = zo.symbol(reloc.target_sym);
+                const symbol = zo.symbol(@backingInt(reloc.target_sym));
                 try dwarf.resolveReloc(
                     entry_off + reloc.source_off,
                     @bitCast(symbol.address(.{}, elf_file) + @as(i64, @intCast(reloc.target_off)) -
@@ -1114,13 +1126,19 @@ const Entry = struct {
         } else if (dwarf.bin_file.cast(.macho)) |macho_file| {
             const zo = macho_file.getZigObject().?;
             for (entry.external_relocs.items) |reloc| {
-                const ref = zo.getSymbolRef(reloc.target_sym, macho_file);
+                const ref = zo.getSymbolRef(@backingInt(reloc.target_sym), macho_file);
                 try dwarf.resolveReloc(
                     entry_off + reloc.source_off,
-                    ref.getSymbol(macho_file).?.getAddress(.{}, macho_file) + @as(i64, @intCast(reloc.target_off)),
+                    ref.getSymbol(macho_file).?.getAddress(.{}, macho_file) +% reloc.target_off,
                     @backingInt(dwarf.address_size),
                 );
             }
+        } else if (dwarf.bin_file.cast(.coff2)) |coff| {
+            for (entry.external_relocs.items) |reloc| try dwarf.resolveReloc(
+                entry_off + reloc.source_off,
+                coff.dwarfSymbolAddress(reloc.target_sym) +% reloc.target_off,
+                @backingInt(dwarf.address_size),
+            );
         }
     }
 };
@@ -4654,7 +4672,7 @@ pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, zir_index: InternPool.TrackedI
 
     const unit = dwarf.debug_info.section.getUnit(dwarf.getUnitIfExists(file.mod.?) orelse return);
     const entry = unit.getEntry(dwarf.decls.get(zir_index) orelse return);
-    try dwarf.getFile().?.writePositionalAll(io, &line_buf, dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + entry.off + DebugInfo.declEntryLineOff(dwarf));
+    try dwarf.writePositionalAll(io, &line_buf, dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + entry.off + DebugInfo.declEntryLineOff(dwarf));
 }
 
 pub fn freeNav(dwarf: *Dwarf, nav_index: InternPool.Nav.Index) void {
@@ -4913,7 +4931,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     if (dwarf.debug_str.section.dirty) {
         const contents = dwarf.debug_str.contents.items;
         try dwarf.debug_str.section.resize(dwarf, contents.len);
-        try dwarf.getFile().?.writePositionalAll(io, contents, dwarf.debug_str.section.off(dwarf));
+        try dwarf.writePositionalAll(io, contents, dwarf.debug_str.section.off(dwarf));
         dwarf.debug_str.section.dirty = false;
     }
     if (dwarf.debug_line.section.dirty) {
@@ -5025,7 +5043,7 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     if (dwarf.debug_line_str.section.dirty) {
         const contents = dwarf.debug_line_str.contents.items;
         try dwarf.debug_line_str.section.resize(dwarf, contents.len);
-        try dwarf.getFile().?.writePositionalAll(io, contents, dwarf.debug_line_str.section.off(dwarf));
+        try dwarf.writePositionalAll(io, contents, dwarf.debug_line_str.section.off(dwarf));
         dwarf.debug_line_str.section.dirty = false;
     }
     if (dwarf.debug_loclists.section.dirty) {
@@ -5074,7 +5092,6 @@ pub fn resolveRelocs(dwarf: *Dwarf) RelocError!void {
     for ([_]*Section{
         &dwarf.debug_abbrev.section,
         &dwarf.debug_aranges.section,
-        &dwarf.debug_frame.section,
         &dwarf.debug_info.section,
         &dwarf.debug_line.section,
         &dwarf.debug_line_str.section,
@@ -5082,6 +5099,7 @@ pub fn resolveRelocs(dwarf: *Dwarf) RelocError!void {
         &dwarf.debug_rnglists.section,
         &dwarf.debug_str.section,
     }) |sec| try sec.resolveRelocs(dwarf);
+    if (dwarf.debug_frame.header.format != .none) try dwarf.debug_frame.section.resolveRelocs(dwarf);
 }
 
 fn DeclValEnum(comptime T: type) type {
@@ -6301,6 +6319,35 @@ fn getFile(dwarf: *Dwarf) ?Io.File {
     return dwarf.bin_file.file;
 }
 
+/// The whole output, when the linker holds it in memory (`MappedFile`) and writes it to the file
+/// when it flushes: what was written to the file itself would then be overwritten.
+fn mappedBytes(dwarf: *Dwarf) ?[]u8 {
+    const coff = dwarf.bin_file.cast(.coff2) orelse return null;
+    return coff.mf.memory_map.memory;
+}
+
+fn writePositionalAll(dwarf: *Dwarf, io: Io, bytes: []const u8, offset: u64) Io.File.WritePositionalError!void {
+    if (dwarf.mappedBytes()) |memory| return @memcpy(memory[@intCast(offset)..][0..bytes.len], bytes);
+    return dwarf.getFile().?.writePositionalAll(io, bytes, offset);
+}
+
+fn readPositionalAll(dwarf: *Dwarf, io: Io, buffer: []u8, offset: u64) Io.File.ReadPositionalError!usize {
+    if (dwarf.mappedBytes()) |memory| {
+        @memcpy(buffer, memory[@intCast(offset)..][0..buffer.len]);
+        return buffer.len;
+    }
+    return dwarf.getFile().?.readPositionalAll(io, buffer, offset);
+}
+
+fn copyRangeAll(dwarf: *Dwarf, io: Io, old_offset: u64, new_offset: u64, size: u64) !void {
+    if (dwarf.mappedBytes()) |memory| return @memmove(
+        memory[@intCast(new_offset)..][0..@intCast(size)],
+        memory[@intCast(old_offset)..][0..@intCast(size)],
+    );
+    const file = dwarf.getFile().?;
+    return link.File.copyRangeAll2(io, file, file, old_offset, new_offset, size);
+}
+
 fn addCommonEntry(dwarf: *Dwarf, unit: Unit.Index) UpdateError!Entry.Index {
     const entry = try dwarf.debug_aranges.section.getUnit(unit).addEntry(dwarf.gpa);
     assert(try dwarf.debug_frame.section.getUnit(unit).addEntry(dwarf.gpa) == entry);
@@ -6341,7 +6388,7 @@ fn resolveReloc(dwarf: *Dwarf, source: u64, target: u64, size: u32) RelocError!v
     const io = comp.io;
     var buf: [8]u8 = undefined;
     dwarf.writeInt(buf[0..size], target);
-    try dwarf.getFile().?.writePositionalAll(io, buf[0..size], source);
+    try dwarf.writePositionalAll(io, buf[0..size], source);
 }
 
 fn unitLengthBytes(dwarf: *Dwarf) u32 {

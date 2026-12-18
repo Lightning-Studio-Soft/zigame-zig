@@ -11,6 +11,7 @@ const Crc32 = std.hash.crc.@"CRC-32/JAMCRC";
 
 const codegen = @import("../codegen.zig");
 const Compilation = @import("../Compilation.zig");
+const Dwarf = @import("Dwarf.zig");
 const InternPool = @import("../InternPool.zig");
 const link = @import("../link.zig");
 const MappedFile = @import("MappedFile.zig");
@@ -69,6 +70,9 @@ section_merge_pending_index: u32,
 packed_lists: [3]PackedList,
 /// The x64 unwind tables: what `.pdata` and `.xdata` hold (see `Unwind`).
 unwind: Unwind,
+/// The DWARF of the Zig code in an image, in its `.debug_*` sections, where `std.debug` reads it
+/// (see `initDwarf`).
+dwarf: ?Dwarf,
 symbols: std.ArrayList(Symbol),
 globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
@@ -1669,6 +1673,7 @@ fn create(
         .section_merge_pending_index = 0,
         .packed_lists = .{ .{}, .{}, .{} },
         .unwind = .{},
+        .dwarf = null,
         .symbols = .empty,
         .globals = .empty,
         .global_pending_index = 0,
@@ -1713,6 +1718,12 @@ fn create(
         std.fs.path.basename(path.sub_path),
     );
     try coff.initBuiltins();
+    if (comp.zcu != null and coff.isImage() and !comp.config.use_llvm) switch (comp.config.debug_format) {
+        .strip => {},
+        .dwarf => |format| try coff.initDwarf(format),
+        // There is no PDB writer, and `std.debug` reads DWARF from an image as well.
+        .code_view => try coff.initDwarf(.@"32"),
+    };
     return coff;
 }
 
@@ -1746,6 +1757,7 @@ pub fn deinit(coff: *Coff) void {
     coff.object_section_table.deinit(gpa);
     for (&coff.packed_lists) |*list| list.entries.deinit(gpa);
     coff.unwind.deinit(gpa);
+    if (coff.dwarf) |*dwarf| dwarf.deinit();
     coff.symbols.deinit(gpa);
     coff.globals.deinit(gpa);
     coff.navs.deinit(gpa);
@@ -2939,17 +2951,29 @@ pub fn getUavVAddr(
 }
 
 pub fn getVAddr(coff: *Coff, reloc_info: link.File.RelocInfo, target_si: Symbol.Index) link.Error!u64 {
-    try coff.addReloc(
-        @fromBackingInt(@intCast(@backingInt(reloc_info.parent.atom_index))),
-        reloc_info.offset,
-        target_si,
-        .{ .known = reloc_info.addend },
-        switch (coff.targetLoad(&coff.headerPtr().machine)) {
-            else => unreachable,
-            .AMD64 => .{ .AMD64 = .ADDR64 },
-            .I386 => .{ .I386 = .DIR32 },
+    switch (reloc_info.parent) {
+        .none => unreachable,
+        .atom_index => |atom_index| try coff.addReloc(
+            @fromBackingInt(@intCast(@backingInt(atom_index))),
+            reloc_info.offset,
+            target_si,
+            .{ .known = reloc_info.addend },
+            switch (coff.targetLoad(&coff.headerPtr().machine)) {
+                else => unreachable,
+                .AMD64 => .{ .AMD64 = .ADDR64 },
+                .I386 => .{ .I386 = .DIR32 },
+            },
+        ),
+        // A value in the debug info: `Dwarf` fills in the address (`dwarfSymbolAddress`).
+        .debug_output => |debug_output| switch (debug_output) {
+            .dwarf => |wip_nav| try wip_nav.infoExternalReloc(.{
+                .source_off = @intCast(reloc_info.offset),
+                .target_sym = @fromBackingInt(@backingInt(target_si)),
+                .target_off = reloc_info.addend,
+            }),
+            .none => unreachable,
         },
-    );
+    }
 
     var vaddr: u64 = target_si.get(coff).rva;
     if (coff.isImage()) vaddr += coff.optionalHeaderField(.image_base);
@@ -3381,8 +3405,12 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
         const virtual_size = coff.optionalHeaderField(.section_alignment);
         const rva: u32 = switch (section_index) {
             0 => @intCast(Node.known.header.location(&coff.mf).resolve(&coff.mf)[1]),
-            else => coff.section_table.values()[section_index - 1].si.get(coff).rva +
-                coff.targetLoad(&section_table[section_index - 1].virtual_size),
+            else => std.mem.alignForward(
+                u32,
+                coff.section_table.values()[section_index - 1].si.get(coff).rva +
+                    coff.targetLoad(&section_table[section_index - 1].virtual_size),
+                virtual_size,
+            ),
         };
 
         break :block .{ virtual_size, rva };
@@ -3412,8 +3440,16 @@ fn addSection(coff: *Coff, name: String, flags: std.coff.SectionHeader.Flags) !S
 
     const name_slice = name.toSlice(coff);
     if (coff.isImage()) {
-        @memcpy(section.name[0..name_slice.len], name_slice);
-        @memset(section.name[name_slice.len..], 0);
+        if (name_slice.len <= header_name_max_len) {
+            @memcpy(section.name[0..name_slice.len], name_slice);
+            @memset(section.name[name_slice.len..], 0);
+        } else {
+            // A long name is "/" and its offset in the string table (see `initDwarf`).
+            @memset(&section.name, 0);
+            _ = std.fmt.bufPrint(&section.name, "/{d}", .{
+                @backingInt(coff.symbol_table.strings.get(name).?),
+            }) catch unreachable;
+        }
         switch (coff.optionalHeaderPtr()) {
             inline else => |optional_header| coff.targetStore(
                 &optional_header.size_of_image,
@@ -3751,6 +3787,108 @@ fn flushUnwind(coff: *Coff, tid: Zcu.PerThread.Id) !void {
     const directory = coff.dataDirectoryPtr(.EXCEPTION);
     coff.targetStore(&directory.virtual_address, if (entries.items.len > 0) unwind_rva else 0);
     coff.targetStore(&directory.size, @intCast(entry_size * entries.items.len));
+}
+
+/// The `Dwarf` sections an image holds, each in an image section of the same name with a dot.
+/// `.debug_frame` is left out: on Windows, the unwind tables say how to walk the stack.
+const dwarf_section_fields = .{
+    "debug_abbrev",
+    "debug_aranges",
+    "debug_info",
+    "debug_line",
+    "debug_line_str",
+    "debug_loclists",
+    "debug_rnglists",
+    "debug_str",
+};
+
+/// Gives an image the DWARF of its Zig code, in sections named `.debug_*` after all the others,
+/// as MinGW's linkers do: `std.debug` reads them from the image file to name a stack trace's
+/// functions, files and lines. Those names are longer than a section header holds, so the image
+/// gets a string table too, which `pointer_to_symbol_table` leads to (there are no symbols).
+fn initDwarf(coff: *Coff, format: std.dwarf.Format) !void {
+    const gpa = coff.base.comp.gpa;
+
+    var strings_size: u32 = @sizeOf(u32);
+    inline for (dwarf_section_fields) |field| strings_size += 1 + field.len + 1;
+    try coff.nodes.ensureUnusedCapacity(gpa, 1);
+    try coff.symbol_table.strings.ensureUnusedCapacity(gpa, dwarf_section_fields.len);
+    coff.symbol_table.strings_ni = try Node.known.header.addHeaderChildAfter(&coff.mf, gpa, .wrap(Node.known.section_table), .{
+        .size = strings_size,
+        .moved = true,
+    });
+    coff.nodes.appendAssumeCapacity(.string_table);
+    const strings = coff.symbol_table.strings_ni.slice(&coff.mf);
+    std.mem.writeInt(u32, strings[0..4], strings_size, coff.targetEndian());
+    var strings_len: u32 = @sizeOf(u32);
+    inline for (dwarf_section_fields) |field| {
+        const name = "." ++ field;
+        @memcpy(strings[strings_len..][0..name.len], name);
+        strings[strings_len + name.len] = 0;
+        coff.symbol_table.strings.putAssumeCapacity(try coff.getOrPutString(name), @fromBackingInt(strings_len));
+        strings_len += name.len + 1;
+    }
+
+    var dwarf: Dwarf = .init(&coff.base, format);
+    errdefer dwarf.deinit();
+    inline for (dwarf_section_fields) |field| {
+        const si = try coff.addSection(try coff.getOrPutString("." ++ field), .{
+            .CNT_INITIALIZED_DATA = true,
+            .MEM_DISCARDABLE = true,
+            .MEM_READ = true,
+        });
+        @field(dwarf, field).section.index = @backingInt(si);
+    }
+    try dwarf.initMetadata();
+    coff.dwarf = dwarf;
+}
+
+pub fn dwarfSectionOffset(coff: *Coff, index: u32) u64 {
+    const si: Symbol.Index = @fromBackingInt(index);
+    return si.node(coff).fileLocation(&coff.mf, true).offset;
+}
+
+pub fn resizeDwarfSection(coff: *Coff, index: u32, size: u64) link.Error!void {
+    const si: Symbol.Index = @fromBackingInt(index);
+    si.node(coff).ensureMinimumSize(&coff.mf, coff.base.comp.gpa, size) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return coff.base.comp.link_diags.fail(
+            "linker failed to grow a debug section: {t}",
+            .{coff.mf.io_err.?},
+        ),
+    };
+}
+
+/// The address a `Dwarf` relocation names: where the image's preferred base puts the symbol.
+pub fn dwarfSymbolAddress(coff: *Coff, sym: link.File.SymbolId) u64 {
+    const si: Symbol.Index = @fromBackingInt(@backingInt(sym));
+    const symbol = si.get(coff);
+    if (symbol.ni == .none) return 0;
+    return coff.optionalHeaderField(.image_base) + symbol.rva;
+}
+
+/// Once the image is laid out: fills in the addresses in the DWARF, and makes each debug
+/// section's virtual size the exact length of its DWARF, which is all of the section that
+/// `std.debug` reads.
+fn flushDwarf(coff: *Coff, tid: Zcu.PerThread.Id) !void {
+    const comp = coff.base.comp;
+    const dwarf = &(coff.dwarf orelse return);
+    dwarf.resolveRelocs() catch |err|
+        return comp.link_diags.fail("linker failed to write the debug info: {t}", .{err});
+
+    const first_index = coff.section_table.count() - dwarf_section_fields.len;
+    var section_index = first_index;
+    inline for (dwarf_section_fields) |field| {
+        defer section_index += 1;
+        const sec = &@field(dwarf, field).section;
+        const si: Symbol.Index = @fromBackingInt(sec.index);
+        assert(si.get(coff).section_number.toIndex() == section_index);
+        coff.targetStore(&coff.sectionTableSlice()[section_index].virtual_size, @intCast(sec.len));
+    }
+    const before = coff.section_table.values()[first_index - 1].si.get(coff).rva +
+        coff.targetLoad(&coff.sectionTableSlice()[first_index - 1].virtual_size);
+    try coff.virtualSlide(first_index, std.mem.alignForward(u32, before, coff.optionalHeaderField(.section_alignment)));
+    while (try coff.idle(tid)) {}
 }
 
 fn objectSectionParentName(coff: *Coff, name: []const u8) []const u8 {
@@ -5764,8 +5902,22 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     const ip = &zcu.intern_pool;
 
     const nav = ip.getNav(nav_index);
-    if (ip.indexToKey(nav.resolved.?.value) == .@"extern") return;
-    if (!Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) return;
+    if (ip.indexToKey(nav.resolved.?.value) == .@"extern") {
+        if (coff.dwarf) |*dwarf| {
+            const extern_si = try coff.navSymbol(zcu, nav_index);
+            var debug_wip_nav = try dwarf.initWipNav(pt, nav_index, @fromBackingInt(@backingInt(extern_si)));
+            defer debug_wip_nav.deinit();
+            dwarf.finishWipNav(pt, nav_index, &debug_wip_nav) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
+                else => |e| return coff.base.cgFail(nav_index, "failed to finish dwarf nav: {t}", .{e}),
+            };
+        }
+        return;
+    }
+    if (!Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) {
+        if (coff.dwarf) |*dwarf| try dwarf.updateComptimeNav(pt, nav_index);
+        return;
+    }
 
     const nmi = try coff.navMapIndex(zcu, nav_index);
     const si = nmi.symbol(coff);
@@ -5796,6 +5948,12 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
         break :ni sym.ni.unwrap().?;
     };
 
+    var debug_wip_nav = if (coff.dwarf) |*dwarf|
+        try dwarf.initWipNav(pt, nav_index, @fromBackingInt(@backingInt(si)))
+    else
+        null;
+    defer if (debug_wip_nav) |*wip_nav| wip_nav.deinit();
+
     {
         var nw: MappedFile.Node.Writer = undefined;
         ni.writer(&coff.mf, gpa, &nw);
@@ -5817,6 +5975,11 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
     if (nav.resolved.?.@"linksection".unwrap()) |_| {
         try ni.resizeLeaf(&coff.mf, gpa, si.get(coff).extra.size);
     }
+
+    if (debug_wip_nav) |*wip_nav| coff.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
+        else => |e| return coff.base.cgFail(nav_index, "failed to finish dwarf nav: {t}", .{e}),
+    };
 }
 
 pub fn lowerUav(
@@ -5915,23 +6078,37 @@ fn updateFuncInner(
         break :ni sym.ni.unwrap().?;
     };
 
-    var nw: MappedFile.Node.Writer = undefined;
-    ni.writer(&coff.mf, gpa, &nw);
-    defer nw.deinit();
-    codegen.emitFunction(
-        &coff.base,
-        pt,
-        func_index,
-        @fromBackingInt(@intCast(@backingInt(si))),
-        mir,
-        &nw.interface,
-        .none,
-    ) catch |err| switch (err) {
-        error.WriteFailed => return nw.err.?,
-        else => |e| return e,
+    var debug_wip_nav = if (coff.dwarf) |*dwarf|
+        try dwarf.initWipNav(pt, func.owner_nav, @fromBackingInt(@backingInt(si)))
+    else
+        null;
+    defer if (debug_wip_nav) |*wip_nav| wip_nav.deinit();
+
+    const code_size: u32 = code_size: {
+        var nw: MappedFile.Node.Writer = undefined;
+        ni.writer(&coff.mf, gpa, &nw);
+        defer nw.deinit();
+        codegen.emitFunction(
+            &coff.base,
+            pt,
+            func_index,
+            @fromBackingInt(@intCast(@backingInt(si))),
+            mir,
+            &nw.interface,
+            if (debug_wip_nav) |*wip_nav| .{ .dwarf = wip_nav } else .none,
+        ) catch |err| switch (err) {
+            error.WriteFailed => return nw.err.?,
+            else => |e| return e,
+        };
+        si.get(coff).extra.size = @intCast(nw.interface.end);
+        try si.applyLocationRelocs(coff);
+        break :code_size @intCast(nw.interface.end);
     };
-    si.get(coff).extra.size = @intCast(nw.interface.end);
-    try si.applyLocationRelocs(coff);
+
+    if (debug_wip_nav) |*wip_nav| coff.dwarf.?.finishWipNavFunc(pt, func.owner_nav, code_size, wip_nav) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
+        else => |e| return coff.base.cgFail(func.owner_nav, "failed to finish dwarf function: {t}", .{e}),
+    };
 }
 
 pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
@@ -6182,6 +6359,15 @@ pub fn flush(
 
     const comp = coff.base.comp;
 
+    if (coff.dwarf) |*dwarf| {
+        const active = comp.zcu.?.activate(tid);
+        defer active.deactivate();
+        dwarf.flush(active.pt) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
+            else => |e| return comp.link_diags.fail("failed to flush dwarf module: {t}", .{e}),
+        };
+    }
+
     while (try coff.resolve(tid)) {}
     while (try coff.idle(tid)) {}
 
@@ -6213,6 +6399,7 @@ pub fn flush(
                 .{coff.mf.io_err.?},
             ),
         };
+        try coff.flushDwarf(tid);
         try coff.reportUndefs(tid);
     }
 
@@ -7184,6 +7371,11 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
         .symbol_table,
         .string_table,
         => |_, tag| {
+            // An image's string table, of long section names, leads its empty symbol table.
+            if (coff.isImage()) return coff.targetStore(
+                &coff.headerPtr().pointer_to_symbol_table,
+                @intCast(ni.fileLocation(&coff.mf, false).offset),
+            );
             if (tag == .symbol_table)
                 coff.targetStore(
                     &coff.headerPtr().pointer_to_symbol_table,
@@ -7427,10 +7619,7 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
                     string_table_offset - (offset + size) > 0;
             }
         },
-        .string_table => {
-            assert(!coff.isImage());
-            coff.targetStore(coff.symbolTableStringLenPtr(), @intCast(size));
-        },
+        .string_table => coff.targetStore(coff.symbolTableStringLenPtr(), @intCast(size)),
         .relocation_table,
         .relocation_table_entry,
         => assert(!coff.isImage()),
@@ -7662,7 +7851,12 @@ fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u32) !void {
         section_sym.rva = rva;
         coff.targetStore(&header.virtual_address, rva);
         try section_sym.ni.unwrap().?.childrenMoved(coff.base.comp.gpa, &coff.mf);
-        rva += coff.targetLoad(&header.virtual_size);
+        // A debug section's virtual size is its exact length (see `flushDwarf`).
+        rva = std.mem.alignForward(
+            u32,
+            rva + coff.targetLoad(&header.virtual_size),
+            coff.optionalHeaderField(.section_alignment),
+        );
     }
     switch (coff.optionalHeaderPtr()) {
         inline else => |optional_header| coff.targetStore(
