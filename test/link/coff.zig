@@ -10,6 +10,41 @@ pub fn addCases(ctx: *LinkContext) void {
         addStackTraceLines(ctx);
     }
 
+    if (ctx.includeTest("gnu-archive")) |case| {
+        // MinGW's and Rust's `ar` write an archive whose only symbol table is the first linker
+        // member, followed by the long names; the members' names are long enough to be there.
+        const first = case.addObject(.{
+            .name = "first-member-with-a-long-name",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes = "int gnu_first(void) { return 40; }",
+        });
+        const second = case.addObject(.{
+            .name = "second-member-with-a-long-name",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes = "int gnu_second(void) { return 2; }",
+        });
+        const ar = ctx.b.addSystemCommand(&.{ ctx.b.graph.zig_exe, "ar", "--format=gnu", "rcs" });
+        const archive = ar.addOutputFileArg("libgnu.a");
+        ar.addFileArg(first.getEmittedBin());
+        ar.addFileArg(second.getEmittedBin());
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .zig_source_bytes =
+            \\extern fn gnu_first() c_int;
+            \\extern fn gnu_second() c_int;
+            \\pub fn main() u8 {
+            \\    return @intCast(gnu_first() + gnu_second() - 42);
+            \\}
+            ,
+        });
+        exe.root_module.addObjectFile(archive);
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     if (ctx.includeTest("many-long-section-names")) |case| {
         // Each long name grows the linker's string table; an object section's name must be read
         // again after that, not through a slice taken before it moved.

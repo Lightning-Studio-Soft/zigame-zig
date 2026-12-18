@@ -5527,10 +5527,7 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
     var opt_longnames: ?[]const u8 = null;
     defer if (opt_longnames) |l| gpa.free(l);
 
-    var members: std.ArrayList(struct {
-        offset: u32,
-        iami: ?InputArchive.Member.Index,
-    }) = .empty;
+    var members: std.ArrayList(ArchiveMemberSlot) = .empty;
     var symbol_member_indices: std.ArrayList(u32) = .empty;
 
     const iai: InputArchive.Index = @fromBackingInt(@intCast(coff.input_archives.items.len));
@@ -5566,10 +5563,17 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
         _ = coff.input_archives.pop();
     }
 
+    defer members.deinit(gpa);
+    defer symbol_member_indices.deinit(gpa);
+    var first_linker_start: u64 = 0;
+    var first_linker_end: u64 = 0;
+    var gnu = false;
+
     var pos = fr.logicalPos();
     const size = try fr.getSize();
     while (pos < size) : (pos = fr.logicalPos()) {
         if ((pos & 1) != 0) try r.discardAll(1);
+        const header_pos = fr.logicalPos();
         const header = try r.takeStruct(std.coff.ArchiveMemberHeader, target_endian);
         const res = try parseArchiveMemberHeader(diags, path, &header, opt_longnames);
 
@@ -5584,13 +5588,41 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                 if (!std.mem.eql(u8, res.name, "/"))
                     return diags.failParse(path, "expected first linker member, found '{s}'", .{res.name});
 
-                try fr.seekTo(fr.logicalPos() + res.size);
+                first_linker_start = fr.logicalPos();
+                first_linker_end = member_end;
+                try fr.seekTo(member_end);
                 opt_expected_kind = .second_linker;
                 continue;
             },
             .second_linker => {
-                if (!std.mem.eql(u8, res.name, "/"))
-                    return diags.failParse(path, "expected second linker member, found '{s}'", .{res.name});
+                if (!std.mem.eql(u8, res.name, "/")) {
+                    // A GNU archive (MinGW's and Rust's `ar`) has no second linker member: the first
+                    // is its symbol table, a big-endian count, then a member offset for each symbol.
+                    try fr.seekTo(first_linker_start);
+                    const num_symbols = try r.takeInt(u32, .big);
+                    if (first_linker_start + 4 + @as(u64, num_symbols) * @sizeOf(u32) > first_linker_end)
+                        return diags.failParse(path, "invalid symbol count 0x{x} in first linker member", .{num_symbols});
+
+                    var slots: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+                    defer slots.deinit(gpa);
+                    try symbol_member_indices.ensureTotalCapacity(gpa, num_symbols);
+                    for (0..num_symbols) |_| {
+                        const offset = try r.takeInt(u32, .big);
+                        const slot = try slots.getOrPut(gpa, offset);
+                        if (!slot.found_existing) {
+                            slot.value_ptr.* = @intCast(members.items.len);
+                            try members.append(gpa, .{ .offset = offset, .iami = null });
+                        }
+                        symbol_member_indices.appendAssumeCapacity(slot.value_ptr.*);
+                    }
+                    try coff.loadArchiveSymbols(path, fr, iai, first_linker_end, members.items, symbol_member_indices.items);
+                    gnu = true;
+
+                    // This member is the longnames member or the first object: read it as such.
+                    try fr.seekTo(header_pos);
+                    opt_expected_kind = .longnames;
+                    continue;
+                }
 
                 const num_members = try r.takeInt(u32, target_endian);
                 pos = fr.logicalPos();
@@ -5613,70 +5645,7 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                 for (0..num_symbols) |_|
                     symbol_member_indices.addOneAssumeCapacity().* = (try r.takeInt(u16, target_endian)) - 1;
 
-                pos = fr.logicalPos();
-                try coff.ensureManyUnusedStringCapacity(num_symbols, @intCast(member_end - pos));
-                try coff.input_archive_members.ensureUnusedCapacity(gpa, num_members);
-                try coff.input_archive_symbols.ensureUnusedCapacity(gpa, num_symbols);
-                try coff.input_archive_symbol_indices.ensureUnusedCapacity(gpa, num_symbols);
-
-                var symbol_i: u32 = 0;
-                while (pos < member_end and symbol_i < num_symbols) : ({
-                    pos = fr.logicalPos();
-                    symbol_i += 1;
-                }) {
-                    const name = if (r.takeDelimiter(0) catch |err| switch (err) {
-                        error.StreamTooLong => null,
-                        else => |e| return e,
-                    }) |n| n else return diags.failParse(path, "unterminated string found in second linker member", .{});
-
-                    const string = coff.getOrPutStringAssumeCapacity(name);
-                    const iamsi: InputArchive.Member.Symbol.Index = @fromBackingInt(@intCast(coff.input_archive_symbols.items.len));
-                    const symbol_gop = coff.input_archive_symbol_indices.getOrPutAssumeCapacity(string);
-                    if (!symbol_gop.found_existing) {
-                        symbol_gop.value_ptr.* = .{
-                            .first = iamsi,
-                            .last = iamsi,
-                        };
-                    } else {
-                        coff.input_archive_symbols.items[@backingInt(symbol_gop.value_ptr.last)].next = iamsi;
-                        symbol_gop.value_ptr.last = iamsi;
-                    }
-
-                    const iami = members.items[symbol_member_indices.items[symbol_i]].iami orelse iami: {
-                        const iami: InputArchive.Member.Index = @fromBackingInt(@intCast(coff.input_archive_members.items.len));
-                        const member_offset = members.items[symbol_member_indices.items[symbol_i]].offset;
-                        coff.input_archive_members.addOneAssumeCapacity().* = .{
-                            .iai = iai,
-                            .name = undefined,
-                            .content = .{
-                                .object = .{
-                                    .offset = member_offset,
-                                    .size = undefined,
-                                },
-                            },
-                            .flags = .{
-                                .is_loaded = false,
-                            },
-                        };
-
-                        members.items[symbol_member_indices.items[symbol_i]].iami = iami;
-                        break :iami iami;
-                    };
-
-                    log.debug("loadArchiveMemberSymbol({s}) = ({d}, {d}, {d})", .{ name, iai, iami, iamsi });
-
-                    coff.input_archive_symbols.addOneAssumeCapacity().* = .{
-                        .iami = iami,
-                        .next = iamsi,
-                    };
-                }
-
-                if (symbol_i != num_symbols)
-                    return diags.failParse(
-                        path,
-                        " expected {d} entries in second linker member string table, but found {d}",
-                        .{ num_symbols, symbol_i },
-                    );
+                try coff.loadArchiveSymbols(path, fr, iai, member_end, members.items, symbol_member_indices.items);
 
                 try fr.seekTo(member_end);
                 opt_expected_kind = .longnames;
@@ -5684,8 +5653,14 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
             },
             .longnames => {
                 // This member is optional
-                if (std.mem.eql(u8, res.name, "//"))
-                    opt_longnames = try r.readAlloc(gpa, @intCast(res.size));
+                if (std.mem.eql(u8, res.name, "//")) {
+                    const longnames = try r.readAlloc(gpa, @intCast(res.size));
+                    // A GNU archive ends each long name with "/\n" rather than a zero.
+                    if (gnu) for (1..longnames.len) |i| {
+                        if (longnames[i - 1] == '/' and longnames[i] == '\n') longnames[i - 1] = 0;
+                    };
+                    opt_longnames = longnames;
+                }
 
                 opt_expected_kind = null;
                 break;
@@ -5790,6 +5765,98 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
             }
         }
     }
+}
+
+/// A member of an archive that its symbol table names, and its loaded index once a symbol needs it.
+const ArchiveMemberSlot = struct {
+    offset: u32,
+    iami: ?InputArchive.Member.Index,
+};
+
+/// Reads the symbol names that follow an archive's symbol table, the `i`th naming the member in
+/// `members[symbol_member_indices[i]]`, and records each symbol as one the archive defines.
+fn loadArchiveSymbols(
+    coff: *Coff,
+    path: std.Build.Cache.Path,
+    fr: *Io.File.Reader,
+    iai: InputArchive.Index,
+    member_end: u64,
+    members: []ArchiveMemberSlot,
+    symbol_member_indices: []const u32,
+) LoadInputError!void {
+    const gpa = coff.base.comp.gpa;
+    const diags = &coff.base.comp.link_diags;
+    const r = &fr.interface;
+    const num_members: u32 = @intCast(members.len);
+    const num_symbols: u32 = @intCast(symbol_member_indices.len);
+
+    var pos = fr.logicalPos();
+    try coff.ensureManyUnusedStringCapacity(num_symbols, @intCast(member_end - pos));
+    try coff.input_archive_members.ensureUnusedCapacity(gpa, num_members);
+    try coff.input_archive_symbols.ensureUnusedCapacity(gpa, num_symbols);
+    try coff.input_archive_symbol_indices.ensureUnusedCapacity(gpa, num_symbols);
+
+    var symbol_i: u32 = 0;
+    while (pos < member_end and symbol_i < num_symbols) : ({
+        pos = fr.logicalPos();
+        symbol_i += 1;
+    }) {
+        const name = if (r.takeDelimiter(0) catch |err| switch (err) {
+            error.StreamTooLong => null,
+            else => |e| return e,
+        }) |n| n else return diags.failParse(path, "unterminated string found in linker member", .{});
+
+        const string = coff.getOrPutStringAssumeCapacity(name);
+        const iamsi: InputArchive.Member.Symbol.Index = @fromBackingInt(@intCast(coff.input_archive_symbols.items.len));
+        const symbol_gop = coff.input_archive_symbol_indices.getOrPutAssumeCapacity(string);
+        if (!symbol_gop.found_existing) {
+            symbol_gop.value_ptr.* = .{
+                .first = iamsi,
+                .last = iamsi,
+            };
+        } else {
+            coff.input_archive_symbols.items[@backingInt(symbol_gop.value_ptr.last)].next = iamsi;
+            symbol_gop.value_ptr.last = iamsi;
+        }
+
+        const slot = symbol_member_indices[symbol_i];
+        if (slot >= members.len)
+            return diags.failParse(path, "invalid member index {d} in linker member", .{slot + 1});
+        const iami = members[slot].iami orelse iami: {
+            const iami: InputArchive.Member.Index = @fromBackingInt(@intCast(coff.input_archive_members.items.len));
+            const member_offset = members[slot].offset;
+            coff.input_archive_members.addOneAssumeCapacity().* = .{
+                .iai = iai,
+                .name = undefined,
+                .content = .{
+                    .object = .{
+                        .offset = member_offset,
+                        .size = undefined,
+                    },
+                },
+                .flags = .{
+                    .is_loaded = false,
+                },
+            };
+
+            members[slot].iami = iami;
+            break :iami iami;
+        };
+
+        log.debug("loadArchiveMemberSymbol({s}) = ({d}, {d}, {d})", .{ name, iai, iami, iamsi });
+
+        coff.input_archive_symbols.addOneAssumeCapacity().* = .{
+            .iami = iami,
+            .next = iamsi,
+        };
+    }
+
+    if (symbol_i != num_symbols)
+        return diags.failParse(
+            path,
+            " expected {d} entries in linker member string table, but found {d}",
+            .{ num_symbols, symbol_i },
+        );
 }
 
 fn loadRes(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) LoadInputError!void {
