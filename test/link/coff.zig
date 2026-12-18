@@ -45,6 +45,97 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
+    if (ctx.includeTest("dlltool-import")) |case| {
+        // GNU dlltool writes an import as objects of `.idata$N` sections: a head with the DLL's
+        // import directory entry, a member for each import, and a tail with the DLL's name. This
+        // one imports kernel32's GetCurrentProcessId as `gnu_pid`.
+        const head = case.addObject(.{
+            .name = "head",
+            .use_llvm = true,
+            .use_lld = true,
+            .asm_source_bytes =
+            \\    .section .idata$2,"w"
+            \\    .globl _head_gnu_lib
+            \\_head_gnu_lib:
+            \\    .rva hname
+            \\    .long 0, 0
+            \\    .rva __gnu_lib_iname
+            \\    .rva fthunk
+            \\    .section .idata$5,"w"
+            \\fthunk:
+            \\    .section .idata$4,"w"
+            \\hname:
+            \\
+            ,
+        });
+        const import = case.addObject(.{
+            .name = "import",
+            .use_llvm = true,
+            .use_lld = true,
+            .asm_source_bytes =
+            \\    .text
+            \\    .globl gnu_pid
+            \\gnu_pid:
+            \\    jmp *__imp_gnu_pid(%rip)
+            \\    .section .idata$7,"w"
+            \\    .rva _head_gnu_lib
+            \\    .section .idata$5,"w"
+            \\    .globl __imp_gnu_pid
+            \\__imp_gnu_pid:
+            \\    .rva name_gnu_pid
+            \\    .long 0
+            \\    .section .idata$4,"w"
+            \\    .rva name_gnu_pid
+            \\    .long 0
+            \\    .section .idata$6,"w"
+            \\name_gnu_pid:
+            \\    .short 0
+            \\    .asciz "GetCurrentProcessId"
+            \\
+            ,
+        });
+        const tail = case.addObject(.{
+            .name = "tail",
+            .use_llvm = true,
+            .use_lld = true,
+            .asm_source_bytes =
+            \\    .section .idata$4,"w"
+            \\    .quad 0
+            \\    .section .idata$5,"w"
+            \\    .quad 0
+            \\    .section .idata$7,"w"
+            \\    .globl __gnu_lib_iname
+            \\__gnu_lib_iname:
+            \\    .asciz "kernel32.dll"
+            \\
+            ,
+        });
+        const ar = ctx.b.addSystemCommand(&.{ ctx.b.graph.zig_exe, "ar", "--format=coff", "rcs" });
+        const archive = ar.addOutputFileArg("libgnu_pid.a");
+        ar.addFileArg(head.getEmittedBin());
+        ar.addFileArg(import.getEmittedBin());
+        ar.addFileArg(tail.getEmittedBin());
+
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .zig_source_bytes =
+            \\extern fn gnu_pid() u32;
+            \\extern const __imp_gnu_pid: *const fn () callconv(.c) u32;
+            \\extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+            \\pub fn main() u8 {
+            \\    const pid = GetCurrentProcessId();
+            \\    if (pid == 0) return 1;
+            \\    if (gnu_pid() != pid) return 2;
+            \\    if (__imp_gnu_pid() != pid) return 3;
+            \\    return 0;
+            \\}
+            ,
+        });
+        exe.root_module.addObjectFile(archive);
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     if (ctx.includeTest("many-long-section-names")) |case| {
         // Each long name grows the linker's string table; an object section's name must be read
         // again after that, not through a slice taken before it moved.

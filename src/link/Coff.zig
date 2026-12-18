@@ -5529,6 +5529,8 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
 
     var members: std.ArrayList(ArchiveMemberSlot) = .empty;
     var symbol_member_indices: std.ArrayList(u32) = .empty;
+    var dlltool_imports: std.ArrayList(struct { member: *InputArchive.Member, head_symbol: String }) = .empty;
+    defer dlltool_imports.deinit(gpa);
 
     const iai: InputArchive.Index = @fromBackingInt(@intCast(coff.input_archives.items.len));
     (try coff.input_archives.addOne(gpa)).* = .{
@@ -5763,9 +5765,292 @@ fn loadArchive(coff: *Coff, path: std.Build.Cache.Path, fr: *Io.File.Reader) Loa
                     machine,
                 });
             }
+
+            // GNU dlltool writes each import as a small object of `.idata$N` sections: read it
+            // as the import it stands for, so its DLL joins the image's own import table.
+            if (machine == expected_machine and res.size <= max_dlltool_member_size) {
+                const bytes = try r.readAlloc(gpa, @intCast(res.size));
+                defer gpa.free(bytes);
+                const object = SmallObject.init(bytes) orelse continue;
+                const import = object.dlltoolImport() orelse continue;
+                try coff.ensureManyUnusedStringCapacity(3, import.symbol_name.len +
+                    import.head_symbol.len + if (import.export_name) |n| n.len else 0);
+                member.content = .{
+                    .import = .{
+                        .symbol_name = coff.getOrPutStringAssumeCapacity(import.symbol_name),
+                        .lib_name = undefined,
+                        .export_name = if (import.export_name) |n| coff.getOrPutStringAssumeCapacity(n).toOptional() else .none,
+                        .import_ordinal_hint = import.ordinal_hint,
+                        .type = if (import.code) .CODE else .DATA,
+                        .name_type = if (import.export_name != null) .NAME_EXPORTAS else .ORDINAL,
+                    },
+                };
+                try dlltool_imports.append(gpa, .{
+                    .member = member,
+                    .head_symbol = coff.getOrPutStringAssumeCapacity(import.head_symbol),
+                });
+            }
         }
     }
+
+    // Each dlltool import names its DLL through two more members: its head's import directory
+    // entry points at a symbol that the DLL's tail member defines, on the DLL's name.
+    var lib_names: std.AutoHashMapUnmanaged(String, String) = .empty;
+    defer lib_names.deinit(gpa);
+    for (dlltool_imports.items) |import| {
+        const lib_name = try lib_names.getOrPut(gpa, import.head_symbol);
+        if (!lib_name.found_existing) {
+            const iname = try coff.dlltoolMemberString(path, fr, iai, import.head_symbol, .head);
+            defer gpa.free(iname);
+            const dll = try coff.dlltoolMemberString(path, fr, iai, try coff.getOrPutString(iname), .tail);
+            defer gpa.free(dll);
+            const ext = ".dll";
+            if (!std.ascii.endsWithIgnoreCase(dll, ext))
+                return diags.failParse(path, "unexpected extension for dlltool import '{s}': '{s}'", .{
+                    import.member.name.toSlice(coff),
+                    dll,
+                });
+            lib_name.value_ptr.* = try coff.getOrPutString(dll[0 .. dll.len - ext.len]);
+        }
+        import.member.content.import.lib_name = lib_name.value_ptr.*;
+    }
 }
+
+/// The largest member read to find out whether it is a dlltool import; theirs are a few hundred
+/// bytes, and compilers' objects are rarely this small.
+const max_dlltool_member_size = 4096;
+
+/// Reads the object that defines `symbol` in archive `iai`: for `.head`, the symbol the import
+/// directory entry there names its DLL by; for `.tail`, the string `symbol` labels. The caller
+/// frees the result.
+fn dlltoolMemberString(
+    coff: *Coff,
+    path: std.Build.Cache.Path,
+    fr: *Io.File.Reader,
+    iai: InputArchive.Index,
+    symbol: String,
+    kind: enum { head, tail },
+) LoadInputError![]u8 {
+    const gpa = coff.base.comp.gpa;
+    const diags = &coff.base.comp.link_diags;
+    const r = &fr.interface;
+    const list = coff.input_archive_symbol_indices.get(symbol) orelse
+        return diags.failParse(path, "no member defines dlltool symbol '{s}'", .{symbol.toSlice(coff)});
+    const member = coff.input_archive_symbols.items[@backingInt(list.first)].iami.member(coff);
+    if (member.iai != iai or member.content != .object or member.content.object.size > max_dlltool_member_size)
+        return diags.failParse(path, "dlltool symbol '{s}' is not in a dlltool member", .{symbol.toSlice(coff)});
+
+    try fr.seekTo(member.content.object.offset + @sizeOf(std.coff.ArchiveMemberHeader));
+    const bytes = try r.readAlloc(gpa, @intCast(member.content.object.size));
+    defer gpa.free(bytes);
+    const found = found: {
+        const object = SmallObject.init(bytes) orelse break :found null;
+        break :found switch (kind) {
+            .head => object.dlltoolHeadName(),
+            .tail => object.definedString(symbol.toSlice(coff)),
+        };
+    } orelse return diags.failParse(path, "malformed dlltool member '{s}'", .{member.name.toSlice(coff)});
+    return gpa.dupe(u8, found);
+}
+
+/// A COFF object in memory, read only as far as recognizing dlltool's members needs. Every offset
+/// is checked: an archive can come from anywhere.
+const SmallObject = struct {
+    bytes: []const u8,
+    section_table: []const u8,
+    symbol_table: []const u8,
+    strings: []const u8,
+
+    const section_size = 40;
+    const symbol_size = 18;
+    const relocation_size = 10;
+
+    fn init(bytes: []const u8) ?SmallObject {
+        if (bytes.len < 20) return null;
+        const num_sections = std.mem.readInt(u16, bytes[2..4], .little);
+        const symbol_table_offset = std.mem.readInt(u32, bytes[8..12], .little);
+        const num_symbols = std.mem.readInt(u32, bytes[12..16], .little);
+        const sections_start = 20 + @as(usize, std.mem.readInt(u16, bytes[16..18], .little));
+        const sections_end = sections_start + @as(usize, num_sections) * section_size;
+        const symbols_end = @as(u64, symbol_table_offset) + @as(u64, num_symbols) * symbol_size;
+        if (sections_end > bytes.len or symbols_end + 4 > bytes.len) return null;
+        const strings_size = std.mem.readInt(u32, bytes[@intCast(symbols_end)..][0..4], .little);
+        if (strings_size < 4 or symbols_end + strings_size > bytes.len) return null;
+        return .{
+            .bytes = bytes,
+            .section_table = bytes[sections_start..sections_end],
+            .symbol_table = bytes[symbol_table_offset..@intCast(symbols_end)],
+            .strings = bytes[@intCast(symbols_end)..][0..strings_size],
+        };
+    }
+
+    fn section(o: SmallObject, index: usize) []const u8 {
+        return o.section_table[index * section_size ..][0..section_size];
+    }
+
+    /// The 0-based index of the section with this short name.
+    fn sectionIndex(o: SmallObject, name: []const u8) ?usize {
+        for (0..o.section_table.len / section_size) |i| {
+            if (std.mem.eql(u8, std.mem.sliceTo(o.section(i)[0..8], 0), name)) return i;
+        }
+        return null;
+    }
+
+    fn sectionData(o: SmallObject, index: usize) ?[]const u8 {
+        const header = o.section(index);
+        const size = std.mem.readInt(u32, header[16..20], .little);
+        const offset = std.mem.readInt(u32, header[20..24], .little);
+        if (@as(u64, offset) + size > o.bytes.len) return null;
+        return o.bytes[offset..][0..size];
+    }
+
+    fn relocations(o: SmallObject, index: usize) ?[]const u8 {
+        const header = o.section(index);
+        const offset = std.mem.readInt(u32, header[24..28], .little);
+        const count = std.mem.readInt(u16, header[32..34], .little);
+        if (@as(u64, offset) + @as(u64, count) * relocation_size > o.bytes.len) return null;
+        return o.bytes[offset..][0 .. @as(usize, count) * relocation_size];
+    }
+
+    const SymbolEntry = struct {
+        name: []const u8,
+        value: u32,
+        /// 1-based; 0 is undefined, and below 0 absolute or debug.
+        section: i16,
+        external: bool,
+    };
+
+    fn symbol(o: SmallObject, index: u32) ?SymbolEntry {
+        if (@as(u64, index) * symbol_size + symbol_size > o.symbol_table.len) return null;
+        const entry = o.symbol_table[index * symbol_size ..][0..symbol_size];
+        const name = if (std.mem.readInt(u32, entry[0..4], .little) == 0) name: {
+            const offset = std.mem.readInt(u32, entry[4..8], .little);
+            if (offset < 4 or offset >= o.strings.len) return null;
+            break :name std.mem.sliceTo(o.strings[offset..], 0);
+        } else std.mem.sliceTo(entry[0..8], 0);
+        return .{
+            .name = name,
+            .value = std.mem.readInt(u32, entry[8..12], .little),
+            .section = std.mem.readInt(i16, entry[12..14], .little),
+            .external = entry[16] == @backingInt(std.coff.StorageClass.EXTERNAL),
+        };
+    }
+
+    /// Calls each symbol in turn, skipping auxiliary records.
+    fn symbolIterator(o: SmallObject) SymbolIterator {
+        return .{ .object = o, .index = 0 };
+    }
+
+    const SymbolIterator = struct {
+        object: SmallObject,
+        index: u32,
+
+        fn next(it: *SymbolIterator) ?SymbolEntry {
+            const sym = it.object.symbol(it.index) orelse return null;
+            it.index += 1 + it.object.symbol_table[it.index * symbol_size + 17];
+            return sym;
+        }
+    };
+
+    /// The symbol a relocation at `offset` in section `index` points at.
+    fn relocationTarget(o: SmallObject, index: usize, offset: u32) ?SymbolEntry {
+        const relocs = o.relocations(index) orelse return null;
+        var i: usize = 0;
+        while (i < relocs.len) : (i += relocation_size) {
+            if (std.mem.readInt(u32, relocs[i..][0..4], .little) == offset)
+                return o.symbol(std.mem.readInt(u32, relocs[i + 4 ..][0..4], .little));
+        }
+        return null;
+    }
+
+    const DlltoolImport = struct {
+        /// Without its `__imp_` prefix.
+        symbol_name: []const u8,
+        /// The name the DLL exports, or null for an import by ordinal.
+        export_name: ?[]const u8,
+        ordinal_hint: u16,
+        code: bool,
+        /// The symbol of the archive's head member, which leads to the DLL's name.
+        head_symbol: []const u8,
+    };
+
+    /// A dlltool import: a `__imp_` symbol on its `.idata$5` entry, which points at a hint and
+    /// name in `.idata$6` or holds an ordinal, and an `.idata$7` that points at the head member.
+    fn dlltoolImport(o: SmallObject) ?DlltoolImport {
+        const iat = o.sectionIndex(".idata$5") orelse return null;
+        const name_link = o.sectionIndex(".idata$7") orelse return null;
+        _ = o.sectionIndex(".idata$4") orelse return null;
+
+        var imp_name: ?[]const u8 = null;
+        var it = o.symbolIterator();
+        while (it.next()) |sym| {
+            if (sym.external and sym.section == iat + 1 and sym.value == 0 and
+                std.mem.startsWith(u8, sym.name, "__imp_")) imp_name = sym.name;
+        }
+        const symbol_name = (imp_name orelse return null)["__imp_".len..];
+
+        // A function's import also defines the symbol itself, on a jump through its entry.
+        var code = false;
+        it = o.symbolIterator();
+        while (it.next()) |sym| {
+            if (!sym.external or sym.section < 1 or !std.mem.eql(u8, sym.name, symbol_name)) continue;
+            if (sym.section > o.section_table.len / section_size) return null;
+            const flags = std.mem.readInt(u32, o.section(@intCast(sym.section - 1))[36..40], .little);
+            code = flags & 0x20 != 0; // IMAGE_SCN_CNT_CODE
+        }
+
+        const head = o.relocationTarget(name_link, 0) orelse return null;
+        if (head.external == false or head.section != 0) return null;
+
+        const entry = o.sectionData(iat) orelse return null;
+        if (entry.len < 8) return null;
+        if (o.relocationTarget(iat, 0)) |hint_name| {
+            if (hint_name.section < 1 or hint_name.section > o.section_table.len / section_size) return null;
+            const data = o.sectionData(@intCast(hint_name.section - 1)) orelse return null;
+            const offset = @as(u64, hint_name.value) + std.mem.readInt(u32, entry[0..4], .little);
+            if (offset + 3 > data.len) return null;
+            const name = std.mem.sliceTo(data[@intCast(offset + 2)..], 0);
+            if (name.len == 0 or offset + 2 + name.len >= data.len) return null;
+            return .{
+                .symbol_name = symbol_name,
+                .export_name = name,
+                .ordinal_hint = std.mem.readInt(u16, data[@intCast(offset)..][0..2], .little),
+                .code = code,
+                .head_symbol = head.name,
+            };
+        }
+        const value = std.mem.readInt(u64, entry[0..8], .little);
+        if (value >> 63 == 0) return null;
+        return .{
+            .symbol_name = symbol_name,
+            .export_name = null,
+            .ordinal_hint = @truncate(value),
+            .code = code,
+            .head_symbol = head.name,
+        };
+    }
+
+    /// The symbol a head member's import directory entry names its DLL by (the entry's name RVA).
+    fn dlltoolHeadName(o: SmallObject) ?[]const u8 {
+        const directory = o.sectionIndex(".idata$2") orelse return null;
+        const name = o.relocationTarget(directory, 12) orelse return null;
+        return if (name.external and name.section == 0) name.name else null;
+    }
+
+    /// The zero-terminated string that the defined symbol `name` labels.
+    fn definedString(o: SmallObject, name: []const u8) ?[]const u8 {
+        var it = o.symbolIterator();
+        while (it.next()) |sym| {
+            if (!sym.external or sym.section < 1 or !std.mem.eql(u8, sym.name, name)) continue;
+            if (sym.section > o.section_table.len / section_size) return null;
+            const data = o.sectionData(@intCast(sym.section - 1)) orelse return null;
+            if (sym.value >= data.len) return null;
+            const string = std.mem.sliceTo(data[sym.value..], 0);
+            return if (string.len < data.len - sym.value) string else null;
+        }
+        return null;
+    }
+};
 
 /// A member of an archive that its symbol table names, and its loaded index once a symbol needs it.
 const ArchiveMemberSlot = struct {
