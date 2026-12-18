@@ -3024,6 +3024,35 @@ test "@intCast vector of signed integer" {
     try expect(y[3] == 4);
 }
 
+test "@intCast vector of signed integer to narrower unsigned keeps values past the signed range" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .hexagon) return error.SkipZigTest;
+
+    const S = struct {
+        fn narrow(comptime n: usize, wide: @Vector(n, i16)) @Vector(n, u8) {
+            return @intCast(wide);
+        }
+        fn doTheTest(comptime n: usize) !void {
+            var wide: @Vector(n, i16) = @splat(150);
+            wide[0] = 255;
+            wide[n - 1] = 0;
+            _ = &wide;
+            const expected: [n]u8 = expected: {
+                var values: [n]u8 = @splat(150);
+                values[0] = 255;
+                values[n - 1] = 0;
+                break :expected values;
+            };
+            const actual: [n]u8 = narrow(n, wide);
+            try expectEqualSlices(u8, &expected, &actual);
+        }
+    };
+    inline for (.{ 2, 4, 8, 16, 32 }) |n| try S.doTheTest(n);
+}
+
 test "result type is preserved into comptime block" {
     const x: u32 = comptime @intCast(123);
     try expect(x == 123);

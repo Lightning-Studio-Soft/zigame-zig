@@ -4592,7 +4592,13 @@ fn airIntCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
         }
     }
 
-    const result = try fg.wip.conv(switch (operand_info.signedness) {
+    // The value fits the destination (checked above), so a narrowing cast's truncation takes the
+    // destination's signedness: an `i16` 150 cast to `u8` fits a `u8` but not an `i8` (`trunc nsw`).
+    const dest_int_info = dest_ty.intInfo(zcu);
+    const result = try fg.wip.conv(switch (if (dest_int_info.bits < operand_info.bits)
+        dest_int_info.signedness
+    else
+        operand_info.signedness) {
         .signed => .signed,
         .unsigned => .unsigned,
     }, operand, dest_llvm_ty, "");

@@ -369,3 +369,42 @@ test "@min/@max with runtime vectors of signed and unsigned integers of same siz
     try expectEqual(@Vector(2, i32){ std.math.minInt(i32), std.math.minInt(u32) }, S.min(a, b));
     try expectEqual(@Vector(2, u32){ std.math.maxInt(u32), std.math.maxInt(i32) }, S.max(a, b));
 }
+
+test "@min/@max narrowing a signed vector to unsigned lanes keeps values past the signed range" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn clamp(comptime n: usize, wide: @Vector(n, i32)) @Vector(n, u8) {
+            return @min(@max(wide, @as(@Vector(n, i32), @splat(0))), @as(@Vector(n, i32), @splat(255)));
+        }
+        fn nonNegative(comptime n: usize, wide: @Vector(n, i32)) @Vector(n, u31) {
+            return @max(wide, @as(@Vector(n, i32), @splat(0)));
+        }
+        fn doTheTest(comptime n: usize) !void {
+            var wide: @Vector(n, i32) = @splat(200);
+            wide[0] = -7;
+            wide[1] = 1 << 30;
+            wide[n - 1] = std.math.maxInt(i32);
+            _ = &wide;
+            comptime assert(@TypeOf(@max(wide, @as(@Vector(n, i32), @splat(0)))) == @Vector(n, u31));
+            comptime assert(@TypeOf(@min(@max(wide, @as(@Vector(n, i32), @splat(0))), @as(@Vector(n, i32), @splat(255)))) == @Vector(n, u8));
+
+            var expected_clamp: [n]u8 = @splat(200);
+            expected_clamp[0] = 0;
+            expected_clamp[1] = 255;
+            expected_clamp[n - 1] = 255;
+            try std.testing.expectEqualSlices(u8, &expected_clamp, &@as([n]u8, clamp(n, wide)));
+
+            var expected_max: [n]u31 = @splat(200);
+            expected_max[0] = 0;
+            expected_max[1] = 1 << 30;
+            expected_max[n - 1] = std.math.maxInt(u31);
+            try std.testing.expectEqualSlices(u31, &expected_max, &@as([n]u31, nonNegative(n, wide)));
+        }
+    };
+    inline for (.{ 4, 8, 16 }) |n| try S.doTheTest(n);
+}
