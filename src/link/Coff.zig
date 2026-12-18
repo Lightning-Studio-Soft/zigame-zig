@@ -4425,7 +4425,12 @@ fn loadObject(
         },
         /// An x64 `.pdata` section, whose entries go to `coff.unwind`.
         unwind: bool = false,
+        /// Where the relocations start and how many there are: past 65535, the header says
+        /// 0xffff and the first relocation holds the count, itself included.
+        relocs_offset: u32 = 0,
+        num_relocs: u32 = 0,
     };
+    const relocation_size = std.coff.Relocation.sizeOf();
 
     const sections: []PendingInputSection = if (coff.isImage()) sections: {
         const sections = try gpa.alloc(PendingInputSection, header.number_of_sections);
@@ -4473,17 +4478,40 @@ fn loadObject(
                     section_name_slice,
                 });
 
-            if (section.header.pointer_to_relocations +
-                @as(u32, section.header.number_of_relocations) * std.coff.Relocation.sizeOf() > fl.size)
-                return diags.failParse(path, "bad relocations location in section {d} `{s}`", .{
-                    section_i,
-                    section_name_slice,
-                });
+            section.relocs_offset = section.header.pointer_to_relocations;
+            section.num_relocs = section.header.number_of_relocations;
 
             if (section.header.pointer_to_raw_data + section.header.size_of_raw_data > fl.size)
                 return diags.failParse(path, "bad raw data location in section {d} `{s}`", .{
                     section_i,
                     section_name_slice,
+                });
+        }
+
+        for (sections, 0..) |*section, section_i| {
+            if (section.header.flags.LNK_NRELOC_OVFL and section.num_relocs == std.math.maxInt(u16)) {
+                if (@as(u64, section.relocs_offset) + relocation_size > fl.size)
+                    return diags.failParse(path, "bad relocations location in section {d} `{s}`", .{
+                        section_i,
+                        section.name.toSlice(coff),
+                    });
+                try fr.seekTo(fl.offset + section.relocs_offset);
+                var first: std.coff.Relocation = undefined;
+                @memcpy(std.mem.asBytes(&first)[0..relocation_size], try r.take(relocation_size));
+                if (target_endian != native_endian)
+                    std.mem.byteSwapAllFields(std.coff.Relocation, &first);
+                if (first.virtual_address == 0)
+                    return diags.failParse(path, "bad extended relocation count in section {d} `{s}`", .{
+                        section_i,
+                        section.name.toSlice(coff),
+                    });
+                section.relocs_offset += relocation_size;
+                section.num_relocs = first.virtual_address - 1;
+            }
+            if (@as(u64, section.relocs_offset) + @as(u64, section.num_relocs) * relocation_size > fl.size)
+                return diags.failParse(path, "bad relocations location in section {d} `{s}`", .{
+                    section_i,
+                    section.name.toSlice(coff),
                 });
         }
 
@@ -5021,7 +5049,7 @@ fn loadObject(
 
     // Resolve pending associations, create parent sections
     var num_included_sections: u16 = 0;
-    var num_included_relocs: u32 = 0;
+    var num_included_relocs: usize = 0;
     for (sections) |*section| {
         comdat: switch (section.comdat_result) {
             .pending_association => |root_assoc_sn| {
@@ -5053,7 +5081,7 @@ fn loadObject(
 
         num_included_sections += 1;
         num_included_symbols += section.num_symbols;
-        num_included_relocs += section.header.number_of_relocations;
+        num_included_relocs += section.num_relocs;
 
         const section_alignment: Alignment = .fromByteUnits(section.header.flags.ALIGN.toByteUnits() orelse 1);
         const section_attributes: ObjectSectionAttributes = .fromFlags(section.header.flags);
@@ -5279,7 +5307,6 @@ fn loadObject(
         }
     }
 
-    const relocation_size = std.coff.Relocation.sizeOf();
     for (sections) |section| {
         if (section.si == .null) continue;
 
@@ -5287,10 +5314,10 @@ fn loadObject(
         assert(loc_sym.loc_relocs == .none);
         loc_sym.loc_relocs = @fromBackingInt(@intCast(coff.relocs.items.len));
 
-        if (section.header.number_of_relocations == 0) continue;
+        if (section.num_relocs == 0) continue;
 
-        try fr.seekTo(fl.offset + section.header.pointer_to_relocations);
-        for (0..section.header.number_of_relocations) |reloc_i| {
+        try fr.seekTo(fl.offset + section.relocs_offset);
+        for (0..section.num_relocs) |reloc_i| {
             var reloc: std.coff.Relocation = undefined;
             @memcpy(std.mem.asBytes(&reloc)[0..relocation_size], try r.take(relocation_size));
             if (target_endian != native_endian)
@@ -5349,8 +5376,8 @@ fn loadObject(
         defer gpa.free(refs);
         @memset(refs, null);
 
-        try fr.seekTo(fl.offset + section.header.pointer_to_relocations);
-        for (0..section.header.number_of_relocations) |reloc_i| {
+        try fr.seekTo(fl.offset + section.relocs_offset);
+        for (0..section.num_relocs) |reloc_i| {
             var reloc: std.coff.Relocation = undefined;
             @memcpy(std.mem.asBytes(&reloc)[0..relocation_size], try r.take(relocation_size));
             if (target_endian != native_endian)

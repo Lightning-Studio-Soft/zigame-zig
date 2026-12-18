@@ -71,6 +71,34 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
+    if (ctx.includeTest("many-relocations")) |case| {
+        // More than 65535 relocations in one section: the header's count says 0xffff and the
+        // first relocation holds the real one.
+        var source: @import("std").ArrayList(u8) = .empty;
+        source.appendSlice(ctx.b.allocator, "int target;\nint *const table[70000] = {\n") catch @panic("OOM");
+        for (0..70000) |_| source.appendSlice(ctx.b.allocator, "&target,\n") catch @panic("OOM");
+        source.appendSlice(ctx.b.allocator, "};\n") catch @panic("OOM");
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes = source.items,
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .zig_source_bytes =
+            \\extern var target: c_int;
+            \\extern const table: [70000]*c_int;
+            \\pub fn main() u8 {
+            \\    return if (table[0] == &target and table[69999] == &target) 0 else 1;
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     if (ctx.includeTest("dlltool-import")) |case| {
         // GNU dlltool writes an import as objects of `.idata$N` sections: a head with the DLL's
         // import directory entry, a member for each import, and a tail with the DLL's name. This
