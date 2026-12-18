@@ -160,6 +160,21 @@ test "rw constraint (x86_64)" {
     try expectEqual(@as(i32, 18), res);
 }
 
+test "discarded result of volatile asm (x86_64)" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+    if (builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    _ = asm volatile ("movl $1, %%eax"
+        : [ret] "={eax}" (-> u32),
+    );
+    _ = asm volatile ("movl $2, %[ret]"
+        : [ret] "=r" (-> u32),
+    );
+    var res: u32 = 3;
+    _ = &res;
+    try expectEqual(@as(u32, 3), res);
+}
+
 test "asm modifiers (AArch64)" {
     if (!builtin.target.cpu.arch.isAARCH64()) return error.SkipZigTest;
 

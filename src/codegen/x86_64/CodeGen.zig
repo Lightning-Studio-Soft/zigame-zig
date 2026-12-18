@@ -178330,6 +178330,15 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
         if (out.constraint.len == 2 and std.ascii.isDigit(out.constraint[1])) continue;
         try self.store(self.typeOf(out.operand), .{ .air_ref = out.operand }, arg_mcv, .{});
     }
+    // A volatile statement runs even when nothing uses its result: free the register it took.
+    if (self.liveness.isUnused(inst)) {
+        if (result.getReg()) |reg| if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| {
+            if (!self.register_manager.isRegIndexFree(tracked_index) and
+                self.register_manager.registers[tracked_index] == inst)
+                self.register_manager.freeRegIndex(tracked_index);
+        };
+        result = .none;
+    }
 
     simple: {
         var buf: [Air.Liveness.bpi - 1]Air.Inst.Ref = @splat(.none);
