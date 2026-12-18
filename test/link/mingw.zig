@@ -6,6 +6,7 @@ pub fn addCases(ctx: *LinkContext) void {
     addObjectSectionAlignment(ctx);
     addCtorsDtorsPriority(ctx);
     addTlsCallbacks(ctx);
+    addTlsCallbackReadOnly(ctx);
 
     if (ctx.includeTest("ctor-dtor")) |case| {
         if (!ctx.link_libc) return;
@@ -253,6 +254,44 @@ fn addCtorsDtorsPriority(ctx: *LinkContext) void {
 
     const run = case.addRunArtifact(exe);
     run.addCheck(.{ .expect_term = .{ .exited = 42 } });
+}
+
+fn addTlsCallbackReadOnly(ctx: *LinkContext) void {
+    if (!ctx.link_libc) return;
+    const case = ctx.includeTest("tls-callback-read-only") orelse return;
+
+    // Rust's std keeps its TLS callback in a read-only `.CRT$XLB`, while the MinGW CRT's `.CRT$X*`
+    // sections are writable: one `.CRT` table holds both.
+    const obj = case.addObject(.{
+        .name = "obj",
+        .use_llvm = true,
+        .use_lld = true,
+        .c_source_bytes =
+        \\#include <windows.h>
+        \\static int process_attach_calls;
+        \\static void NTAPI on_tls(PVOID module, DWORD reason, PVOID reserved) {
+        \\    (void)module;
+        \\    (void)reserved;
+        \\    if (reason == DLL_PROCESS_ATTACH) process_attach_calls++;
+        \\}
+        \\__attribute__((section(".CRT$XLB"), used)) const PIMAGE_TLS_CALLBACK tls_callback = on_tls;
+        \\int process_attach_count(void) { return process_attach_calls; }
+        ,
+    });
+
+    const exe = case.addExecutable(.{
+        .name = "test",
+        .zig_source_bytes =
+        \\extern fn process_attach_count() c_int;
+        \\pub fn main() u8 {
+        \\    return @intCast(process_attach_count());
+        \\}
+        ,
+    });
+    exe.root_module.addObject(obj);
+
+    const run = case.addRunArtifact(exe);
+    run.addCheck(.{ .expect_term = .{ .exited = 1 } });
 }
 
 fn addTlsCallbacks(ctx: *LinkContext) void {

@@ -2276,7 +2276,7 @@ pub fn initBuiltins(coff: *Coff) !void {
         try coff.symbols.ensureUnusedCapacity(gpa, 10);
         try coff.globals.ensureUnusedCapacity(gpa, 2);
         try coff.nodes.ensureUnusedCapacity(gpa, 10);
-        try coff.section_merges.ensureUnusedCapacity(gpa, 2);
+        try coff.section_merges.ensureUnusedCapacity(gpa, 3);
 
         const lists: []const struct { global: []const u8, start: String, end: String } = &.{
             .{ .global = "__CTOR_LIST__", .start = .@".ctors", .end = .@".ctors$ZZZ" },
@@ -2287,6 +2287,9 @@ pub fn initBuiltins(coff: *Coff) !void {
         // as MEM_WRITE, and would have mismatced section flags.
         try coff.section_merges.put(gpa, .@".ctors", .@".rdata");
         try coff.section_merges.put(gpa, .@".dtors", .@".rdata");
+        // So can the CRT's `.CRT$X*` tables, while Rust's std keeps its TLS callback in a
+        // read-only one.
+        try coff.section_merges.put(gpa, try coff.getOrPutString(".CRT"), .@".rdata");
 
         for (lists, coff.packed_lists[0..2]) |list, *packed_list| {
             const addr_info = coff.targetAddrInfo();
