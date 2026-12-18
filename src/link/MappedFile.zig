@@ -1020,7 +1020,8 @@ fn compactNode(mf: *MappedFile, gpa: Allocator, ni: Node.Index, depth: CompactDe
         };
         return error.MappedFileIo;
     };
-    // Windows does not shrink a file while it is mapped: the mapping comes back at the new size.
+    // Windows does not shrink a file while it is mapped: the mapping comes back at the new size,
+    // and no longer, which would grow the file again there.
     mf.unmap();
     mf.memory_map.file.setLength(mf.io, new_size) catch |err| switch (err) {
         error.Canceled => |e| return e,
@@ -1029,7 +1030,7 @@ fn compactNode(mf: *MappedFile, gpa: Allocator, ni: Node.Index, depth: CompactDe
             return error.MappedFileIo;
         },
     };
-    try mf.ensureTotalCapacityPrecise(@intCast(new_size));
+    try mf.map(@intCast(new_size));
     try ni.setLocation(mf, gpa, offset, new_size);
 }
 
@@ -2515,9 +2516,14 @@ pub fn ensureTotalCapacityPrecise(mf: *MappedFile, new_capacity: usize) Error!vo
         };
         unmap(mf);
     }
+    try mf.map(aligned_capacity);
+}
 
+/// Maps the file's first `len` bytes; nothing is mapped before. (On Windows a mapping longer than
+/// the file grows the file.)
+fn map(mf: *MappedFile, len: usize) Error!void {
     const file = mf.memory_map.file;
-    mf.memory_map = Io.File.MemoryMap.create(io, file, .{ .len = aligned_capacity }) catch |err| {
+    mf.memory_map = Io.File.MemoryMap.create(mf.io, file, .{ .len = len }) catch |err| {
         mf.io_err = switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
@@ -2651,6 +2657,28 @@ test "compact gives back the room that growth left" {
     try std.testing.expectEqual(file_size, try tmp_file.length(io));
     for (first_leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xaa, byte);
     for (second_leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xbb, byte);
+}
+
+test "a root aligned below the block size ends the file at its last byte" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var tmp_file = try tmp_dir.dir.createFile(io, "test.mf", .{ .read = true });
+    defer tmp_file.close(io);
+    var mf: MappedFile = try .init(tmp_file, gpa, io);
+    defer mf.deinit(gpa);
+
+    const leaf = try Node.Index.root.addFloatingChild(&mf, gpa, .{ .size = 4096 + 512 });
+    @memset(leaf.slice(&mf), 0xcc);
+    try Node.Index.root.realign(&mf, gpa, .fromByteUnits(512));
+    try Node.Index.root.compact(&mf, gpa, .children);
+    mf.verify();
+
+    try std.testing.expectEqual([2]u64{ 0, 4096 + 512 }, Node.Index.root.location(&mf).resolve(&mf));
+    try std.testing.expectEqual(4096 + 512, try tmp_file.length(io));
+    for (leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xcc, byte);
 }
 
 test "compact packs inside headers, and only as deep as asked" {
