@@ -675,6 +675,18 @@ pub const Node = extern struct {
             mf.updateWriters();
         }
 
+        /// Packs the children of `ni` against each other in order (with `.deep`, theirs first)
+        /// and shrinks `ni` to its last child; at the root, the file shrinks too.
+        ///
+        /// A node grows a quarter ahead of its size, and one that cannot grow in place moves
+        /// and leaves its old range empty. This gives that room back, for a file that is not
+        /// updated again. Leaves keep their size, footers stay at the end, and a node with
+        /// footers keeps its size.
+        pub fn compact(ni: Node.Index, mf: *MappedFile, gpa: Allocator, depth: CompactDepth) Error!void {
+            try mf.compactNode(gpa, ni, depth);
+            mf.updateWriters();
+        }
+
         /// Updates a node's alignment to exactly `new_alignment`. Valid for any node.
         ///
         /// If the node's current offset or size is not sufficiently aligned, it will be moved
@@ -957,6 +969,68 @@ fn addNode(mf: *MappedFile, gpa: Allocator, opts: struct {
     if (opts.add_options.next_moved) try new_ni.nextMoved(gpa, mf);
 
     return new_ni;
+}
+
+pub const CompactDepth = enum {
+    /// Only the node's own children move: what lies inside each stays where it is.
+    children,
+    /// Every container below the node is packed, the deepest first.
+    deep,
+};
+
+fn compactNode(mf: *MappedFile, gpa: Allocator, ni: Node.Index, depth: CompactDepth) Error!void {
+    mf.nodes_lock.assertUnlocked();
+
+    var child_oni = ni.first(mf);
+    if (child_oni == .none) return;
+    var end: u64 = 0;
+    var has_footers = false;
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+        switch (child_ni.position(mf)) {
+            // Headers lie end to end from the start, and the floating children after them.
+            .header, .floating => {
+                if (depth == .deep) try mf.compactNode(gpa, child_ni, .deep);
+                const offset, const size = child_ni.location(mf).resolve(mf);
+                const new_offset = child_ni.alignment(mf).forward(end);
+                assert(new_offset <= offset);
+                if (new_offset < offset) {
+                    const parent_file_offset = ni.fileLocation(mf, false).offset;
+                    try mf.moveRange(parent_file_offset + offset, parent_file_offset + new_offset, size);
+                    try child_ni.setLocation(mf, gpa, new_offset, size);
+                }
+                end = new_offset + size;
+            },
+            // Footers end where their parent ends, so the parent keeps its size.
+            .footer => has_footers = true,
+        }
+    }
+    if (has_footers) return;
+
+    const offset, const size = ni.location(mf).resolve(mf);
+    const new_size = ni.alignment(mf).forward(end);
+    if (new_size >= size) return;
+    if (ni != .root) return ni.setLocation(mf, gpa, offset, new_size);
+
+    mf.memory_map.write(mf.io) catch |err| {
+        mf.io_err = switch (err) {
+            error.Canceled => |e| return e,
+            error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
+            error.NotOpenForWriting => error.Unexpected, // we definitely opened the file for writing
+            else => |e| e,
+        };
+        return error.MappedFileIo;
+    };
+    // Windows does not shrink a file while it is mapped: the mapping comes back at the new size.
+    mf.unmap();
+    mf.memory_map.file.setLength(mf.io, new_size) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| {
+            mf.io_err = e;
+            return error.MappedFileIo;
+        },
+    };
+    try mf.ensureTotalCapacityPrecise(@intCast(new_size));
+    try ni.setLocation(mf, gpa, offset, new_size);
 }
 
 fn shrinkLeafNode(
@@ -2542,6 +2616,81 @@ fn verifyNode(mf: *MappedFile, parent_ni: Node.Index) void {
     }
 }
 
+test "compact gives back the room that growth left" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var tmp_file = try tmp_dir.dir.createFile(io, "test.mf", .{ .read = true });
+    defer tmp_file.close(io);
+    var mf: MappedFile = try .init(tmp_file, gpa, io);
+    defer mf.deinit(gpa);
+
+    // A section of two groups. The first outgrows its place and moves past the second, which
+    // leaves the start of the section empty, and each grows a quarter ahead.
+    const section = try Node.Index.root.addFloatingChild(&mf, gpa, .{});
+    const first = try section.addFloatingChild(&mf, gpa, .{});
+    const first_leaf = try first.addFloatingChild(&mf, gpa, .{ .size = 64 });
+    const second = try section.addFloatingChild(&mf, gpa, .{});
+    const second_leaf = try second.addFloatingChild(&mf, gpa, .{ .size = 64 });
+    try first_leaf.resizeLeaf(&mf, gpa, 4096);
+    @memset(first_leaf.slice(&mf), 0xaa);
+    @memset(second_leaf.slice(&mf), 0xbb);
+    try std.testing.expect(section.location(&mf).resolve(&mf)[1] > 4096 + 64);
+    try std.testing.expectEqual(Node.Index.Optional.wrap(second), section.first(&mf));
+
+    try Node.Index.root.compact(&mf, gpa, .deep);
+    mf.verify();
+
+    try std.testing.expectEqual([2]u64{ 0, 64 }, second.location(&mf).resolve(&mf));
+    try std.testing.expectEqual([2]u64{ 64, 4096 }, first.location(&mf).resolve(&mf));
+    try std.testing.expectEqual([2]u64{ 0, 4096 + 64 }, section.location(&mf).resolve(&mf));
+    const file_size = mf.flags.block_size.forward(4096 + 64);
+    try std.testing.expectEqual([2]u64{ 0, file_size }, Node.Index.root.location(&mf).resolve(&mf));
+    try std.testing.expectEqual(file_size, try tmp_file.length(io));
+    for (first_leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xaa, byte);
+    for (second_leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xbb, byte);
+}
+
+test "compact packs inside headers, and only as deep as asked" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var tmp_file = try tmp_dir.dir.createFile(io, "test.mf", .{ .read = true });
+    defer tmp_file.close(io);
+    var mf: MappedFile = try .init(tmp_file, gpa, io);
+    defer mf.deinit(gpa);
+
+    // A section whose groups are headers. The first group's leaf grows, so the group keeps
+    // room a quarter ahead and the second group lies after that room.
+    const section = try Node.Index.root.addFloatingChild(&mf, gpa, .{});
+    const first = try section.addHeaderChildAfter(&mf, gpa, .none, .{});
+    const first_leaf = try first.addFloatingChild(&mf, gpa, .{ .size = 64 });
+    const second = try section.addHeaderChildAfter(&mf, gpa, .wrap(first), .{});
+    const second_leaf = try second.addFloatingChild(&mf, gpa, .{ .size = 64 });
+    try first_leaf.resizeLeaf(&mf, gpa, 4096);
+    @memset(first_leaf.slice(&mf), 0xaa);
+    @memset(second_leaf.slice(&mf), 0xbb);
+    const first_size = first.location(&mf).resolve(&mf)[1];
+    try std.testing.expect(first_size > 4096);
+
+    // The root's own children only: the section keeps what lies inside it.
+    try Node.Index.root.compact(&mf, gpa, .children);
+    mf.verify();
+    try std.testing.expectEqual([2]u64{ 0, first_size }, first.location(&mf).resolve(&mf));
+
+    try section.compact(&mf, gpa, .deep);
+    mf.verify();
+    try std.testing.expectEqual([2]u64{ 0, 4096 }, first.location(&mf).resolve(&mf));
+    try std.testing.expectEqual([2]u64{ 4096, 64 }, second.location(&mf).resolve(&mf));
+    try std.testing.expectEqual([2]u64{ 0, 4096 + 64 }, section.location(&mf).resolve(&mf));
+    for (first_leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xaa, byte);
+    for (second_leaf.sliceConst(&mf)) |byte| try std.testing.expectEqual(0xbb, byte);
+}
+
 test "fuzz node operations" {
     try std.testing.fuzz({}, fuzzOneNodeOperations, .{});
 }
@@ -2607,7 +2756,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
         .rangeAtMost(u64, min_nonzero_size, max_size, 1),
     };
 
-    while (!smith.eos()) switch (smith.value(enum { add, resize, realign })) {
+    while (!smith.eos()) switch (smith.value(enum { add, resize, realign, compact })) {
         .add => {
             const parent_ni = nodes.keys()[smith.index(nodes.count())];
 
@@ -2724,6 +2873,10 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
                     @memmove(slice[slice.len - 4 ..][0..4], slice[old_size - 4 ..][0..4]);
                 }
             }
+        },
+        .compact => {
+            const ni = nodes.keys()[smith.index(nodes.count())];
+            try ni.compact(&mf, gpa, smith.value(MappedFile.CompactDepth));
         },
     };
 

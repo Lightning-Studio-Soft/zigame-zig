@@ -71,6 +71,34 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
+    if (ctx.includeTest("packed-image")) |case| {
+        // A node grows a quarter ahead, and one that moves leaves its old range behind; an
+        // image that is not updated again keeps none of that room in the file.
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .zig_source_bytes =
+            \\const std = @import("std");
+            \\pub fn main() void {
+            \\    std.debug.print("{d} {s}\n", .{ 42, "packed" });
+            \\}
+            ,
+        });
+        const checker = ctx.b.addExecutable(.{
+            .name = ctx.b.fmt("packed-image-check-{s}", .{ctx.target_desc}),
+            .root_module = ctx.b.createModule(.{
+                .root_source_file = ctx.sourcePath("packed_image_check.zig"),
+                .target = ctx.b.graph.host,
+            }),
+        });
+        const check = ctx.b.addRunArtifact(checker);
+        check.addFileArg(exe.getEmittedBin());
+        check.addCheck(.{ .expect_term = .{ .exited = 0 } });
+        ctx.step.dependOn(&check.step);
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_stderr_match = "42 packed" });
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     if (ctx.includeTest("many-relocations")) |case| {
         // More than 65535 relocations in one section: the header's count says 0xffff and the
         // first relocation holds the real one.

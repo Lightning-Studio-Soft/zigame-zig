@@ -3712,6 +3712,64 @@ pub fn setUnwindInfo(coff: *Coff, si: Symbol.Index, info: ?X64UnwindInfo) !void 
     try coff.unwind.funcs.put(gpa, si, @intCast(gop.index));
 }
 
+/// The bytes of the unwind tables: a RUNTIME_FUNCTION for each function, then the UNWIND_INFOs.
+fn unwindLen(coff: *Coff) u32 {
+    const unwind = &coff.unwind;
+    var len: u32 = @intCast(12 * (unwind.funcs.count() + unwind.objects.items.len));
+    for (unwind.infos.keys()) |*info| len += Unwind.infoLen(info);
+    return len;
+}
+
+/// Gives the unwind tables `len` bytes in `.rdata`. A packed image places them before it packs
+/// (`compactSections`): they name addresses, so nothing moves once they are written.
+fn placeUnwind(coff: *Coff, tid: Zcu.PerThread.Id, len: u32) !void {
+    const gpa = coff.base.comp.gpa;
+    const unwind = &coff.unwind;
+    if (unwind.si == .null) {
+        try coff.nodes.ensureUnusedCapacity(gpa, 1);
+        try coff.symbols.ensureUnusedCapacity(gpa, 1);
+        const ni = try Symbol.Index.rdata.node(coff).addFloatingChild(&coff.mf, gpa, .{
+            .size = len,
+            .alignment = .@"4",
+            .moved = true,
+        });
+        unwind.si = coff.addSymbolAssumeCapacity();
+        coff.nodes.appendAssumeCapacity(.{ .builtin = unwind.si });
+        const sym = unwind.si.get(coff);
+        sym.ni = .wrap(ni);
+        sym.section_number = Symbol.Index.rdata.get(coff).section_number;
+    } else try unwind.si.node(coff).ensureMinimumSize(&coff.mf, gpa, len);
+    while (try coff.idle(tid)) {}
+}
+
+/// An image that is not updated again gives back the room its nodes grew ahead: each grows a
+/// quarter at a time, and one that cannot grow in place moves and leaves its old range empty,
+/// all of it zeros in the file. This packs every section before any address is written down
+/// (the unwind tables, the DWARF); `compactFile` then packs the sections in the file.
+fn compactSections(coff: *Coff, tid: Zcu.PerThread.Id) !void {
+    const unwind = &coff.unwind;
+    if (unwind.funcs.count() + unwind.objects.items.len > 0 or unwind.si != .null)
+        try coff.placeUnwind(tid, coff.unwindLen());
+    // A DWARF section keeps what `Dwarf` wrote, before `flushDwarf` makes that its virtual size.
+    if (coff.dwarf) |*dwarf| inline for (dwarf_section_fields) |field| {
+        const sec = &@field(dwarf, field).section;
+        const ni = @as(Symbol.Index, @fromBackingInt(sec.index)).node(coff);
+        const size = ni.alignment(&coff.mf).forward(sec.len);
+        if (size < ni.location(&coff.mf).resolve(&coff.mf)[1]) try ni.resizeLeaf(&coff.mf, coff.base.comp.gpa, size);
+    };
+    for (coff.section_table.values()) |entry|
+        try entry.si.node(coff).compact(&coff.mf, coff.base.comp.gpa, .deep);
+    while (try coff.idle(tid)) {}
+}
+
+/// Once every address is written: the sections lie end to end in the file, which ends with the
+/// last one. Only the sections move, and only in the file (an address is virtual), so what is
+/// written inside them stays true.
+fn compactFile(coff: *Coff, tid: Zcu.PerThread.Id) !void {
+    try Node.known.file.compact(&coff.mf, coff.base.comp.gpa, .children);
+    while (try coff.idle(tid)) {}
+}
+
 /// Writes the RUNTIME_FUNCTION table sorted by address, then the UNWIND_INFOs of Zig functions,
 /// and points the exception directory at the table. It runs at the end of every flush of an
 /// image, once every symbol has its final address.
@@ -3732,21 +3790,7 @@ fn flushUnwind(coff: *Coff, tid: Zcu.PerThread.Id) !void {
         len += Unwind.infoLen(info);
     }
 
-    if (unwind.si == .null) {
-        try coff.nodes.ensureUnusedCapacity(gpa, 1);
-        try coff.symbols.ensureUnusedCapacity(gpa, 1);
-        const ni = try Symbol.Index.rdata.node(coff).addFloatingChild(&coff.mf, gpa, .{
-            .size = len,
-            .alignment = .@"4",
-            .moved = true,
-        });
-        unwind.si = coff.addSymbolAssumeCapacity();
-        coff.nodes.appendAssumeCapacity(.{ .builtin = unwind.si });
-        const sym = unwind.si.get(coff);
-        sym.ni = .wrap(ni);
-        sym.section_number = Symbol.Index.rdata.get(coff).section_number;
-    } else try unwind.si.node(coff).ensureMinimumSize(&coff.mf, gpa, len);
-    while (try coff.idle(tid)) {}
+    try coff.placeUnwind(tid, len);
 
     const RuntimeFunction = struct {
         begin: u32,
@@ -6365,7 +6409,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
 
     if (nav.resolved.?.@"linksection".unwrap()) |_| {
         try ni.resizeLeaf(&coff.mf, gpa, si.get(coff).extra.size);
-    }
+    } else try coff.trimNode(ni, si.get(coff).extra.size);
 
     if (debug_wip_nav) |*wip_nav| coff.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
@@ -6495,11 +6539,24 @@ fn updateFuncInner(
         try si.applyLocationRelocs(coff);
         break :code_size @intCast(nw.interface.end);
     };
+    try coff.trimNode(ni, code_size);
 
     if (debug_wip_nav) |*wip_nav| coff.dwarf.?.finishWipNavFunc(pt, func.owner_nav, code_size, wip_nav) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
         else => |e| return coff.base.cgFail(func.owner_nav, "failed to finish dwarf function: {t}", .{e}),
     };
+}
+
+/// A node's writer grows it a quarter at a time, and the room left over stayed in the file as
+/// zeros. Once its content is final, a node of an image gives back what that content does not
+/// use; an incremental link keeps it for the next update.
+fn trimNode(coff: *Coff, ni: MappedFile.Node.Index, size: u64) !void {
+    if (coff.base.comp.config.incremental or !coff.isImage()) return;
+    if (ni.first(&coff.mf) != .none) return;
+    const trimmed = ni.alignment(&coff.mf).forward(size);
+    _, const node_size = ni.location(&coff.mf).resolve(&coff.mf);
+    if (trimmed == 0 or trimmed >= node_size) return;
+    try ni.resizeLeaf(&coff.mf, coff.base.comp.gpa, trimmed);
 }
 
 pub fn updateErrorData(coff: *Coff, pt: Zcu.PerThread) !void {
@@ -6783,6 +6840,14 @@ pub fn flush(
     while (try coff.idle(tid)) {}
 
     if (coff.isImage()) {
+        const packed_image = !comp.config.incremental;
+        if (packed_image) coff.compactSections(tid) catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to pack the sections: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
         coff.flushUnwind(tid) catch |err| switch (err) {
             else => |e| return e,
             error.MappedFileIo => return comp.link_diags.fail(
@@ -6792,6 +6857,13 @@ pub fn flush(
         };
         try coff.flushDwarf(tid);
         try coff.reportUndefs(tid);
+        if (packed_image) coff.compactFile(tid) catch |err| switch (err) {
+            else => |e| return e,
+            error.MappedFileIo => return comp.link_diags.fail(
+                "linker failed to pack the file: {t}",
+                .{coff.mf.io_err.?},
+            ),
+        };
     }
 
     if (comp.emit_implib) |implib_file|
@@ -7118,21 +7190,24 @@ fn flushUav(
         break :ni sym.ni.unwrap().?;
     };
 
-    var nw: MappedFile.Node.Writer = undefined;
-    ni.writer(&coff.mf, gpa, &nw);
-    defer nw.deinit();
-    codegen.generateSymbol(
-        &coff.base,
-        pt,
-        .fromInterned(uav_val),
-        &nw.interface,
-        .{ .atom_index = @fromBackingInt(@intCast(@backingInt(si))) },
-    ) catch |err| switch (err) {
-        error.WriteFailed => return nw.err.?,
-        else => |e| return e,
-    };
-    si.get(coff).extra.size = @intCast(nw.interface.end);
-    try si.applyLocationRelocs(coff);
+    {
+        var nw: MappedFile.Node.Writer = undefined;
+        ni.writer(&coff.mf, gpa, &nw);
+        defer nw.deinit();
+        codegen.generateSymbol(
+            &coff.base,
+            pt,
+            .fromInterned(uav_val),
+            &nw.interface,
+            .{ .atom_index = @fromBackingInt(@intCast(@backingInt(si))) },
+        ) catch |err| switch (err) {
+            error.WriteFailed => return nw.err.?,
+            else => |e| return e,
+        };
+        si.get(coff).extra.size = @intCast(nw.interface.end);
+        try si.applyLocationRelocs(coff);
+    }
+    try coff.trimNode(ni, si.get(coff).extra.size);
 }
 
 fn aliasGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, alias_si: Symbol.Index) !void {
@@ -7727,23 +7802,26 @@ fn flushLazy(coff: *Coff, pt: Zcu.PerThread, lmr: Node.LazyMapRef) !void {
     };
 
     var required_alignment: InternPool.Alignment = .none;
-    var nw: MappedFile.Node.Writer = undefined;
-    ni.writer(&coff.mf, gpa, &nw);
-    defer nw.deinit();
-    codegen.generateLazySymbol(
-        &coff.base,
-        pt,
-        lazy,
-        &required_alignment,
-        &nw.interface,
-        .none,
-        .{ .atom_index = @fromBackingInt(@intCast(@backingInt(si))) },
-    ) catch |err| switch (err) {
-        error.WriteFailed => return nw.err.?,
-        else => |e| return e,
-    };
-    si.get(coff).extra.size = @intCast(nw.interface.end);
-    try si.applyLocationRelocs(coff);
+    {
+        var nw: MappedFile.Node.Writer = undefined;
+        ni.writer(&coff.mf, gpa, &nw);
+        defer nw.deinit();
+        codegen.generateLazySymbol(
+            &coff.base,
+            pt,
+            lazy,
+            &required_alignment,
+            &nw.interface,
+            .none,
+            .{ .atom_index = @fromBackingInt(@intCast(@backingInt(si))) },
+        ) catch |err| switch (err) {
+            error.WriteFailed => return nw.err.?,
+            else => |e| return e,
+        };
+        si.get(coff).extra.size = @intCast(nw.interface.end);
+        try si.applyLocationRelocs(coff);
+    }
+    try coff.trimNode(ni, si.get(coff).extra.size);
 }
 
 fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
