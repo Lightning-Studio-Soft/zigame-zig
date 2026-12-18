@@ -1,10 +1,12 @@
-//! Fails when an image keeps room it does not use: a section whose raw data runs more than a page
-//! past its virtual size, a page of zeros in `.text`, `.debug_info` or `.debug_line`, or more than a
-//! page after the sections. (A section with no file offset, as `.bss` has, may still take its size
-//! in the file.)
+//! Fails when an image keeps room it does not use: headers or a section whose raw data runs past
+//! their size rounded up to the file alignment, a run of zeros in `.text`, `.debug_info` or
+//! `.debug_line` longer than any alignment asks for, or more than a page after the sections. (A
+//! section with no file offset, as `.bss` has, may still take its size in the file.)
 const std = @import("std");
 
 const page = 4096;
+/// Functions are aligned to at most 64 bytes, and DWARF entries to none.
+const longest_zero_run = 1024;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -16,13 +18,21 @@ pub fn main(init: std.process.Init) !void {
     const pe = std.mem.readInt(u32, image[0x3c..][0..4], .little);
     const number_of_sections = std.mem.readInt(u16, image[pe + 6 ..][0..2], .little);
     const size_of_optional_header = std.mem.readInt(u16, image[pe + 20 ..][0..2], .little);
-    const section_table = pe + 24 + size_of_optional_header;
+    const optional_header = pe + 24;
+    const file_alignment = std.mem.readInt(u32, image[optional_header + 36 ..][0..4], .little);
+    const size_of_headers = std.mem.readInt(u32, image[optional_header + 60 ..][0..4], .little);
+    const section_table = optional_header + size_of_optional_header;
     // A name longer than 8 bytes is "/" and its offset in the string table, after the symbols.
     const pointer_to_symbol_table = std.mem.readInt(u32, image[pe + 12 ..][0..4], .little);
     const number_of_symbols = std.mem.readInt(u32, image[pe + 16 ..][0..4], .little);
     const strings = image[pointer_to_symbol_table + 18 * number_of_symbols ..];
 
     var failed = false;
+    const headers_len: u32 = @intCast(section_table + 40 * number_of_sections);
+    if (size_of_headers > std.mem.alignForward(u32, headers_len, file_alignment)) {
+        std.debug.print("headers: {d} bytes in the file for {d}\n", .{ size_of_headers, headers_len });
+        failed = true;
+    }
     var end: usize = 0;
     var unplaced: usize = 0;
     for (0..number_of_sections) |i| {
@@ -42,11 +52,11 @@ pub fn main(init: std.process.Init) !void {
         }
         end = @max(end, pointer_to_raw_data + size_of_raw_data);
 
-        if (size_of_raw_data > virtual_size + page) {
+        if (size_of_raw_data > std.mem.alignForward(u32, virtual_size, file_alignment)) {
             std.debug.print("section {s}: {d} bytes in the file for {d} in memory\n", .{ name, size_of_raw_data, virtual_size });
             failed = true;
         }
-        // Code, and the debug sections whose entries are packed, hold no page of zeros.
+        // Code, and the debug sections whose entries are packed, hold no long run of zeros.
         const dense = for ([_][]const u8{ ".text", ".debug_info", ".debug_line" }) |dense_name| {
             if (std.mem.eql(u8, name, dense_name)) break true;
         } else false;
@@ -57,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
                 run = if (byte == 0) run + 1 else 0;
                 longest = @max(longest, run);
             }
-            if (longest >= page) {
+            if (longest > longest_zero_run) {
                 std.debug.print("section {s}: a run of {d} zero bytes\n", .{ name, longest });
                 failed = true;
             }

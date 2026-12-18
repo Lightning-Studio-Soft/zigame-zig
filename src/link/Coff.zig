@@ -3750,23 +3750,69 @@ fn compactSections(coff: *Coff, tid: Zcu.PerThread.Id) !void {
     const unwind = &coff.unwind;
     if (unwind.funcs.count() + unwind.objects.items.len > 0 or unwind.si != .null)
         try coff.placeUnwind(tid, coff.unwindLen());
+    const mf = &coff.mf;
+    const gpa = coff.base.comp.gpa;
+    // The sections, and the object sections the linker made, are aligned to the file's block
+    // size (64 KiB on Windows) so that growing one can insert whole blocks. Nothing grows now:
+    // each takes what its contents need, and a section in the file the file alignment.
+    for (coff.section_table.values()) |entry| {
+        const ni = entry.si.node(coff);
+        const contents = try coff.relaxAlignments(ni);
+        if (ni.alignment(mf) == mf.flags.block_size)
+            try ni.realign(mf, gpa, contents.max(.fromByteUnits(default_file_alignment)));
+    }
     // A DWARF section keeps what `Dwarf` wrote, before `flushDwarf` makes that its virtual size.
     if (coff.dwarf) |*dwarf| inline for (dwarf_section_fields) |field| {
         const sec = &@field(dwarf, field).section;
         const ni = @as(Symbol.Index, @fromBackingInt(sec.index)).node(coff);
-        const size = ni.alignment(&coff.mf).forward(sec.len);
-        if (size < ni.location(&coff.mf).resolve(&coff.mf)[1]) try ni.resizeLeaf(&coff.mf, coff.base.comp.gpa, size);
+        const size = ni.alignment(mf).forward(sec.len);
+        if (size < ni.location(mf).resolve(mf)[1]) try ni.resizeLeaf(mf, gpa, size);
     };
     for (coff.section_table.values()) |entry|
-        try entry.si.node(coff).compact(&coff.mf, coff.base.comp.gpa, .deep);
+        try entry.si.node(coff).compact(mf, gpa, .deep);
     while (try coff.idle(tid)) {}
 }
 
-/// Once every address is written: the sections lie end to end in the file, which ends with the
-/// last one. Only the sections move, and only in the file (an address is virtual), so what is
-/// written inside them stays true.
+/// Lowers each node under `ni` that is aligned to the file's block size to the alignment its own
+/// children need (an empty leaf needs none), and returns what `ni`'s children need. Header
+/// siblings keep their alignments non-increasing, as `objectSectionMapIndex` places them.
+fn relaxAlignments(coff: *Coff, ni: MappedFile.Node.Index) !Alignment {
+    const mf = &coff.mf;
+    var needed_by_children: Alignment = .@"1";
+    var next_header: Alignment = .@"1";
+    var child_oni = ni.last(mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(mf)) {
+        const alignment = child_ni.alignment(mf);
+        const inner: ?Alignment = if (child_ni.first(mf) != .none) try coff.relaxAlignments(child_ni) else null;
+        var needed = if (alignment != mf.flags.block_size)
+            alignment
+        else if (inner) |a|
+            a
+        else if (child_ni.location(mf).resolve(mf)[1] == 0)
+            .@"1"
+        else
+            alignment;
+        if (child_ni.position(mf) == .header) {
+            needed = needed.max(next_header);
+            next_header = needed;
+        }
+        if (needed.compare(.lt, alignment)) try child_ni.realign(mf, coff.base.comp.gpa, needed);
+        needed_by_children = needed_by_children.max(needed);
+    }
+    return needed_by_children;
+}
+
+/// Once every address is written: the headers and then the sections lie end to end in the file,
+/// which ends with the last one. Only the sections move, and only in the file (an address is
+/// virtual), so what is written inside them stays true.
 fn compactFile(coff: *Coff, tid: Zcu.PerThread.Id) !void {
-    try Node.known.file.compact(&coff.mf, coff.base.comp.gpa, .children);
+    const mf = &coff.mf;
+    const gpa = coff.base.comp.gpa;
+    const file_alignment: Alignment = .fromByteUnits(default_file_alignment);
+    try Node.known.header.realign(mf, gpa, file_alignment);
+    try Node.known.header.compact(mf, gpa, .children);
+    try Node.known.file.realign(mf, gpa, file_alignment);
+    try Node.known.file.compact(mf, gpa, .children);
     while (try coff.idle(tid)) {}
 }
 
