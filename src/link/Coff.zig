@@ -3744,8 +3744,8 @@ fn placeUnwind(coff: *Coff, tid: Zcu.PerThread.Id, len: u32) !void {
 
 /// An image that is not updated again gives back the room its nodes grew ahead: each grows a
 /// quarter at a time, and one that cannot grow in place moves and leaves its old range empty,
-/// all of it zeros in the file. This packs every section before any address is written down
-/// (the unwind tables, the DWARF); `compactFile` then packs the sections in the file.
+/// all of it zeros in the file. This packs every section and the headers before any address is
+/// written down (the unwind tables, the DWARF); `compactFile` then packs the sections in the file.
 fn compactSections(coff: *Coff, tid: Zcu.PerThread.Id) !void {
     const unwind = &coff.unwind;
     if (unwind.funcs.count() + unwind.objects.items.len > 0 or unwind.si != .null)
@@ -3770,6 +3770,19 @@ fn compactSections(coff: *Coff, tid: Zcu.PerThread.Id) !void {
     };
     for (coff.section_table.values()) |entry|
         try entry.si.node(coff).compact(mf, gpa, .deep);
+    // The headers keep only their bytes too, and the sections follow them in memory: the loader
+    // refuses an image whose first section does not start at the headers' size rounded up to the
+    // section alignment, and the headers took a whole block (64 KiB on Windows).
+    try Node.known.header.realign(mf, gpa, .fromByteUnits(default_file_alignment));
+    try Node.known.header.compact(mf, gpa, .children);
+    while (try coff.idle(tid)) {}
+    const first_rva = std.mem.alignForward(
+        u32,
+        coff.optionalHeaderField(.size_of_headers),
+        coff.optionalHeaderField(.section_alignment),
+    );
+    if (first_rva < coff.section_table.values()[0].si.get(coff).rva)
+        try coff.virtualSlide(0, first_rva);
     while (try coff.idle(tid)) {}
 }
 
@@ -3808,10 +3821,7 @@ fn relaxAlignments(coff: *Coff, ni: MappedFile.Node.Index) !Alignment {
 fn compactFile(coff: *Coff, tid: Zcu.PerThread.Id) !void {
     const mf = &coff.mf;
     const gpa = coff.base.comp.gpa;
-    const file_alignment: Alignment = .fromByteUnits(default_file_alignment);
-    try Node.known.header.realign(mf, gpa, file_alignment);
-    try Node.known.header.compact(mf, gpa, .children);
-    try Node.known.file.realign(mf, gpa, file_alignment);
+    try Node.known.file.realign(mf, gpa, .fromByteUnits(default_file_alignment));
     try Node.known.file.compact(mf, gpa, .children);
     while (try coff.idle(tid)) {}
 }

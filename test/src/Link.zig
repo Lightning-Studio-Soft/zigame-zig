@@ -73,7 +73,13 @@ pub const Case = struct {
         exe: *Step.Compile,
     ) *Step.Run {
         const run_step = self.ctx.b.addRunArtifact(exe);
-        run_step.skip_foreign_checks = true;
+        // An image the loader refuses reads as foreign, so with foreign checks skipped a native
+        // Windows image that cannot run would pass as skipped. (Elsewhere a native image may need a
+        // dynamic linker the host does not have.)
+        const target = self.ctx.target.result;
+        const host = self.ctx.b.graph.host.result;
+        run_step.skip_foreign_checks = !(target.os.tag == .windows and host.os.tag == .windows and
+            target.cpu.arch == host.cpu.arch);
         self.ctx.step.dependOn(&run_step.step);
         return run_step;
     }

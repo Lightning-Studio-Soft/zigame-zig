@@ -1,7 +1,9 @@
 //! Fails when an image keeps room it does not use: headers or a section whose raw data runs past
 //! their size rounded up to the file alignment, a run of zeros in `.text`, `.debug_info` or
 //! `.debug_line` longer than any alignment asks for, or more than a page after the sections. (A
-//! section with no file offset, as `.bss` has, may still take its size in the file.)
+//! section with no file offset, as `.bss` has, may still take its size in the file.) Fails too when
+//! Windows would refuse to load it: the sections must lie end to end in memory, the first at the
+//! headers' size rounded up to the section alignment, and the image must end with the last.
 const std = @import("std");
 
 const page = 4096;
@@ -19,7 +21,9 @@ pub fn main(init: std.process.Init) !void {
     const number_of_sections = std.mem.readInt(u16, image[pe + 6 ..][0..2], .little);
     const size_of_optional_header = std.mem.readInt(u16, image[pe + 20 ..][0..2], .little);
     const optional_header = pe + 24;
+    const section_alignment = std.mem.readInt(u32, image[optional_header + 32 ..][0..4], .little);
     const file_alignment = std.mem.readInt(u32, image[optional_header + 36 ..][0..4], .little);
+    const size_of_image = std.mem.readInt(u32, image[optional_header + 56 ..][0..4], .little);
     const size_of_headers = std.mem.readInt(u32, image[optional_header + 60 ..][0..4], .little);
     const section_table = optional_header + size_of_optional_header;
     // A name longer than 8 bytes is "/" and its offset in the string table, after the symbols.
@@ -33,6 +37,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("headers: {d} bytes in the file for {d}\n", .{ size_of_headers, headers_len });
         failed = true;
     }
+    var next_rva = std.mem.alignForward(u32, size_of_headers, section_alignment);
     var end: usize = 0;
     var unplaced: usize = 0;
     for (0..number_of_sections) |i| {
@@ -43,6 +48,12 @@ pub fn main(init: std.process.Init) !void {
         else
             short_name;
         const virtual_size = std.mem.readInt(u32, header[8..12], .little);
+        const virtual_address = std.mem.readInt(u32, header[12..16], .little);
+        if (virtual_address != next_rva) {
+            std.debug.print("section {s}: at 0x{x} in memory, where the loader wants 0x{x}\n", .{ name, virtual_address, next_rva });
+            failed = true;
+        }
+        next_rva = std.mem.alignForward(u32, virtual_address + virtual_size, section_alignment);
         const size_of_raw_data = std.mem.readInt(u32, header[16..20], .little);
         const pointer_to_raw_data = std.mem.readInt(u32, header[20..24], .little);
         if (size_of_raw_data == 0) continue;
@@ -72,6 +83,10 @@ pub fn main(init: std.process.Init) !void {
                 failed = true;
             }
         }
+    }
+    if (size_of_image != next_rva) {
+        std.debug.print("image: 0x{x} bytes in memory, where the sections end at 0x{x}\n", .{ size_of_image, next_rva });
+        failed = true;
     }
     if (image.len > end + unplaced + page) {
         std.debug.print("file: {d} bytes after the sections\n", .{image.len - end - unplaced});
