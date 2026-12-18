@@ -200,6 +200,30 @@ test "cancel blocked read from pipe" {
     try future.cancel(io);
 }
 
+test "a write to a pipe whose reader closed its end is a broken pipe" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // The pipe a child's stdin gets; a child that exits closes the reader's end, and the pipe
+    // is then closing (STATUS_PIPE_CLOSING) rather than broken.
+    const pipe = try threaded.windowsCreatePipe(.{
+        .server = .{ .mode = .{ .IO = .SYNCHRONOUS_NONALERT } },
+        .client = .{ .mode = .{ .IO = .SYNCHRONOUS_NONALERT } },
+        .outbound = true,
+    });
+    std.os.windows.CloseHandle(pipe[1]);
+    const write_end: Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer write_end.close(io);
+
+    try std.testing.expectError(error.BrokenPipe, write_end.writeStreamingAll(io, "for no one\n"));
+}
+
 test "memory mapping fallback" {
     if (builtin.os.tag == .wasi and builtin.link_libc) {
         // https://github.com/ziglang/zig/issues/20747 (open fd does not have write permission)

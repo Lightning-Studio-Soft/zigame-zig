@@ -10019,7 +10019,8 @@ fn ntWriteFileResult(io_status_block: *const windows.IO_STATUS_BLOCK) !usize {
         .INVALID_USER_BUFFER => return error.SystemResources,
         .NO_MEMORY => return error.SystemResources,
         .QUOTA_EXCEEDED => return error.SystemResources,
-        .PIPE_BROKEN => return error.BrokenPipe,
+        // The reader closed its end: broken, or closing while the handle is torn down.
+        .PIPE_BROKEN, .PIPE_CLOSING => return error.BrokenPipe,
         .INVALID_HANDLE => return error.NotOpenForWriting,
         .FILE_LOCK_CONFLICT => return error.LockViolation,
         .ACCESS_DENIED => return error.AccessDenied,
