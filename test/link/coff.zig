@@ -45,6 +45,32 @@ pub fn addCases(ctx: *LinkContext) void {
         run.addCheck(.{ .expect_term = .{ .exited = 0 } });
     }
 
+    if (ctx.includeTest("many-sections")) |case| {
+        // A section per function, each with its unwind sections: 9000 sections, more than a u16
+        // times nine can count.
+        var source: @import("std").ArrayList(u8) = .empty;
+        for (0..3000) |i| source.print(ctx.b.allocator, "int f{d}(void) {{ return {d}; }}\n", .{ i, i }) catch @panic("OOM");
+        const obj = case.addObject(.{
+            .name = "obj",
+            .use_llvm = true,
+            .use_lld = true,
+            .c_source_bytes = source.items,
+            .c_source_flags = &.{"-ffunction-sections"},
+        });
+        const exe = case.addExecutable(.{
+            .name = "test",
+            .zig_source_bytes =
+            \\extern fn f2999() c_int;
+            \\pub fn main() u8 {
+            \\    return if (f2999() == 2999) 0 else 1;
+            \\}
+            ,
+        });
+        exe.root_module.addObject(obj);
+        const run = case.addRunArtifact(exe);
+        run.addCheck(.{ .expect_term = .{ .exited = 0 } });
+    }
+
     if (ctx.includeTest("dlltool-import")) |case| {
         // GNU dlltool writes an import as objects of `.idata$N` sections: a head with the DLL's
         // import directory entry, a member for each import, and a tail with the DLL's name. This

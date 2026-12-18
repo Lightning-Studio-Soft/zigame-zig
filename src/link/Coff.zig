@@ -4381,10 +4381,11 @@ fn loadObject(
     };
     defer gpa.free(string_table);
 
+    // An object compiled with a section per function can have more than 65535 / 9 sections.
     try coff.ensureManyUnusedStringCapacity(
-        header.number_of_sections + header.number_of_symbols,
-        header.number_of_sections * 9 +
-            header.number_of_symbols * 9 +
+        @as(u32, header.number_of_sections) + header.number_of_symbols,
+        @as(usize, header.number_of_sections) * 9 +
+            @as(usize, header.number_of_symbols) * 9 +
             string_table_len - @sizeOf(u32),
     );
 
