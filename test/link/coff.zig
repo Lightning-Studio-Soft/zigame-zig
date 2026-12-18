@@ -38,7 +38,8 @@ fn addUnwindZigFrames(ctx: *LinkContext) void {
     // Windows walks a stack with the unwind tables (`.pdata` and `.xdata`). Each callee saves
     // some of the registers that its caller set, the last with a large aligned frame; unwinding
     // it twice must give back those registers and both callers' frames. One is exported, which
-    // gives its symbol an alias. The exit code names the callee that failed.
+    // gives its symbol an alias. The exit code names the callee that failed, 5 being a function
+    // that ends with a call, whose return address must still fall in its own entry.
     const exe = case.addExecutable(.{
         .name = "test",
         .zig_source_bytes =
@@ -135,12 +136,24 @@ fn addUnwindZigFrames(ctx: *LinkContext) void {
         \\        unwound[1].Rip == @returnAddress() and unwound[1].Rbp == caller_frame;
         \\}
         \\
+        \\/// Ends with its call, as nothing follows a call that does not return, yet the return address
+        \\/// it leaves must still find this function's unwind entry.
+        \\noinline fn endsWithCall() noreturn {
+        \\    exitWithEntryCheck(@intFromPtr(&endsWithCall));
+        \\}
+        \\noinline fn exitWithEntryCheck(caller: usize) noreturn {
+        \\    var image_base: usize = 0;
+        \\    const entry = RtlLookupFunctionEntry(@returnAddress(), &image_base, null);
+        \\    const found = if (entry) |e| image_base + e.BeginAddress == caller else false;
+        \\    windows.ntdll.RtlExitUserProcess(if (found) 0 else 5);
+        \\}
+        \\
         \\pub fn main() u8 {
         \\    const callees = [_]*const fn () callconv(.c) void{ &saveNone, &saveOne, &saveSix, &saveSeven };
         \\    for (callees, 1..) |callee, index| {
         \\        if (!callWithKnownRegisters(@intFromPtr(callee), @frameAddress())) return @intCast(index);
         \\    }
-        \\    return 0;
+        \\    endsWithCall();
         \\}
         ,
     });

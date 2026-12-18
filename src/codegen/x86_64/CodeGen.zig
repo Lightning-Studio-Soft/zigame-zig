@@ -2175,7 +2175,13 @@ fn gen(
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
             };
-        } else null;
+        } else epilogue: {
+            // Windows finds a frame's unwind entry by its return address, so a function must not end
+            // with a call, as one to a function that does not return would: its return address would
+            // fall past the function's end.
+            if (self.target.os.tag == .windows) try self.asmOpOnly(.{ ._3, .int });
+            break :epilogue null;
+        };
 
         const frame_layout = try self.computeFrameLayout(fn_info.cc);
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
