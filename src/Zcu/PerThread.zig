@@ -3354,6 +3354,9 @@ fn analyzeFuncBodyInner(
             func.comptime_args.get(ip),
         ) |inst, comptime_arg| {
             if (comptime_arg == .none) continue;
+            // By value, as debug info describes it even if the body does not use it.
+            try sema.dependOnTypeLayout(Value.fromInterned(comptime_arg).typeOf(zcu), inner_block.nodeOffset(.zero));
+            try sema.dependOnValueLayouts(.fromInterned(comptime_arg), inner_block.nodeOffset(.zero));
             sema.inst_map.putAssumeCapacityNoClobber(inst, Air.internedToRef(comptime_arg));
         }
     }

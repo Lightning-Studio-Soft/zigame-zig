@@ -83,8 +83,12 @@ uavs: std.array_hash_map.Auto(InternPool.Index, Symbol.Index),
 uav_generations: std.ArrayList(u32),
 lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
     map: std.array_hash_map.Auto(InternPool.Index, Symbol.Index),
+    /// For each of `map`, `Zcu.link_generation` of the update in which it was last written.
+    generations: std.ArrayList(u32),
     pending_index: u32,
 }),
+/// Lazy code/data from an earlier update which must be written again.
+pending_lazy: std.ArrayList(Node.LazyMapRef),
 pending_uavs: std.array_hash_map.Auto(Node.UavMapIndex, struct {
     alignment: InternPool.Alignment,
 }),
@@ -1685,8 +1689,10 @@ fn create(
         .uav_generations = .empty,
         .lazy = .initFill(.{
             .map = .empty,
+            .generations = .empty,
             .pending_index = 0,
         }),
+        .pending_lazy = .empty,
         .pending_uavs = .empty,
         .relocs = .empty,
         .first_free_reloc = .none,
@@ -1767,7 +1773,11 @@ pub fn deinit(coff: *Coff) void {
     coff.navs.deinit(gpa);
     coff.uavs.deinit(gpa);
     coff.uav_generations.deinit(gpa);
-    for (&coff.lazy.values) |*lazy| lazy.map.deinit(gpa);
+    for (&coff.lazy.values) |*lazy| {
+        lazy.map.deinit(gpa);
+        lazy.generations.deinit(gpa);
+    }
+    coff.pending_lazy.deinit(gpa);
     coff.pending_uavs.deinit(gpa);
     coff.relocs.deinit(gpa);
     coff.* = undefined;
@@ -2936,11 +2946,25 @@ pub fn uavSymbol(coff: *Coff, uav_val: InternPool.Index) !Symbol.Index {
 
 pub fn lazySymbol(coff: *Coff, lazy: link.File.LazySymbol) !Symbol.Index {
     const gpa = coff.base.comp.gpa;
+    const zcu = coff.base.comp.zcu.?;
+    const generations = &coff.lazy.getPtr(lazy.kind).generations;
     try coff.symbols.ensureUnusedCapacity(gpa, 1);
+    try coff.pending_lazy.ensureUnusedCapacity(gpa, 1);
+    try generations.ensureUnusedCapacity(gpa, 1);
     const sym_gop = try coff.lazy.getPtr(lazy.kind).map.getOrPut(gpa, lazy.ty);
     if (!sym_gop.found_existing) {
         sym_gop.value_ptr.* = try coff.initSymbolAssumeCapacity();
+        generations.appendAssumeCapacity(zcu.link_generation);
         coff.synth_prog_node.increaseEstimatedTotalItems(1);
+    } else if (generations.items[sym_gop.index] != zcu.link_generation) {
+        generations.items[sym_gop.index] = zcu.link_generation;
+        // Like a UAV: whoever refers to this was analyzed again, and the same enum type can have its
+        // tags in another order or with other values. What belongs to an error set never changes, and
+        // the names of all errors are written by `updateErrorData`.
+        if (Type.fromInterned(lazy.ty).zigTypeTag(zcu) == .@"enum") {
+            coff.synth_prog_node.increaseEstimatedTotalItems(1);
+            coff.pending_lazy.appendAssumeCapacity(.{ .kind = lazy.kind, .index = @intCast(sym_gop.index) });
+        }
     }
     return sym_gop.value_ptr.*;
 }
@@ -7046,11 +7070,16 @@ fn resolve(coff: *Coff, tid: Zcu.PerThread.Id) !bool {
                 };
             break :task;
         }
-        var lazy_it = coff.lazy.iterator();
-        while (lazy_it.next()) |lazy| if (lazy.value.pending_index < lazy.value.map.count()) {
+        const pending_lazy: ?Node.LazyMapRef = coff.pending_lazy.pop() orelse new: {
+            var lazy_it = coff.lazy.iterator();
+            while (lazy_it.next()) |lazy| if (lazy.value.pending_index < lazy.value.map.count()) {
+                defer lazy.value.pending_index += 1;
+                break :new .{ .kind = lazy.key, .index = lazy.value.pending_index };
+            };
+            break :new null;
+        };
+        if (pending_lazy) |lmr| {
             const pt: Zcu.PerThread = .{ .zcu = comp.zcu.?, .tid = tid };
-            const lmr: Node.LazyMapRef = .{ .kind = lazy.key, .index = lazy.value.pending_index };
-            lazy.value.pending_index += 1;
             const kind = switch (lmr.kind) {
                 .code => "code",
                 .const_data => "data",
@@ -7072,7 +7101,7 @@ fn resolve(coff: *Coff, tid: Zcu.PerThread.Id) !bool {
                 ),
             };
             break :task;
-        };
+        }
         if (coff.symbol_table.pending_symbol_index < coff.symbol_table.symbols.count()) {
             defer coff.symbol_table.pending_symbol_index += 1;
             const si = coff.symbol_table.symbols.keys()[coff.symbol_table.pending_symbol_index];
@@ -7102,6 +7131,7 @@ fn resolve(coff: *Coff, tid: Zcu.PerThread.Id) !bool {
 
     if (coff.section_merge_pending_index < coff.section_merges.count()) return true;
     if (coff.pending_uavs.count() > 0) return true;
+    if (coff.pending_lazy.items.len > 0) return true;
     if (coff.pending_input != null) return true;
     if (coff.exports_complete and coff.globals.count() > coff.global_pending_index) return true;
     assert(!coff.exports_complete or coff.inputs_complete);
@@ -7206,8 +7236,9 @@ fn idleProgNode(
             const ip = &coff.base.comp.zcu.?.intern_pool;
             break :name ip.getNav(nmi.navIndex(coff)).fqn.toSlice(ip);
         },
-        .uav => |umi| std.fmt.bufPrint(&name, "{f}", .{
-            Value.fromInterned(umi.uavValue(coff)).fmtValue(.{
+        // Not its value: it can be left over from an earlier update and not fit its type any more.
+        .uav => |umi| std.fmt.bufPrint(&name, "constant of type {f}", .{
+            Value.fromInterned(umi.uavValue(coff)).typeOf(coff.base.comp.zcu.?).fmt(.{
                 .zcu = coff.base.comp.zcu.?,
                 .tid = tid,
             }),

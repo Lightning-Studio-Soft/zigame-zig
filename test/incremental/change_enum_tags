@@ -1,0 +1,85 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const kinds = @import("kinds.zig");
+const Kind = kinds.Kind;
+const Thing = kinds.Thing;
+var kind: Kind = .run;
+var thing: Thing = .{ .walk = 1 };
+var tag: Thing.Tag = .walk;
+var number: u8 = 200;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try stdout_writer.interface.print("{s} {d} {s} {s} {d} {}\n", .{
+        name(&kind),
+        order(&kind),
+        thingName(&thing),
+        @tagName(tag),
+        thingOrder(&thing),
+        std.enums.fromInt(Kind, number) == null,
+    });
+}
+// None of these refer to a tag by its place or its number: what they compile to is written once for
+// the whole type, and not by the function that uses it.
+noinline fn name(of: *const Kind) []const u8 {
+    return @tagName(of.*);
+}
+noinline fn thingName(of: *const Thing) []const u8 {
+    return @tagName(of.*);
+}
+noinline fn order(of: *const Kind) u32 {
+    return switch (of.*) {
+        .idle => 1,
+        .run => 2,
+        .jump => 3,
+    };
+}
+noinline fn thingOrder(of: *const Thing) u32 {
+    return switch (of.*) {
+        .stand => 1,
+        .walk => |step| step + 1,
+        .fall => 3,
+    };
+}
+#file=kinds.zig
+pub const Kind = enum(u8) { idle, run, jump };
+pub const Thing = union(enum) {
+    stand: u32,
+    walk: u8,
+    fall,
+    pub const Tag = @typeInfo(Thing).@"union".tag_type.?;
+};
+#expect_stdout="run 2 walk walk 2 true\n"
+
+#update=the tags change places
+#file=kinds.zig
+pub const Kind = enum(u8) { run, jump, idle };
+pub const Thing = union(enum) {
+    walk: u8,
+    fall,
+    stand: u32,
+    pub const Tag = @typeInfo(Thing).@"union".tag_type.?;
+};
+#expect_stdout="run 2 walk walk 2 true\n"
+
+#update=the tags get other numbers
+#file=kinds.zig
+pub const Kind = enum(u8) { run = 7, jump = 200, idle = 1 };
+pub const Thing = union(enum(u8)) {
+    walk: u8 = 9,
+    fall = 1,
+    stand: u32 = 0,
+    pub const Tag = @typeInfo(Thing).@"union".tag_type.?;
+};
+#expect_stdout="run 2 walk walk 2 false\n"
+
+#update=and back
+#file=kinds.zig
+pub const Kind = enum(u8) { idle, run, jump };
+pub const Thing = union(enum) {
+    stand: u32,
+    walk: u8,
+    fall,
+    pub const Tag = @typeInfo(Thing).@"union".tag_type.?;
+};
+#expect_stdout="run 2 walk walk 2 true\n"

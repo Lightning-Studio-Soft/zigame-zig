@@ -173,9 +173,13 @@ lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
         first_symbol_reloc: SymbolReloc.Index,
         /// The start index of the contiguous sequence of GOT relocations in this lazy code/data.
         first_got_reloc: GotReloc.Index,
+        /// `Zcu.link_generation` of the update in which this lazy code/data was last written.
+        generation: u32,
     }),
     pending_index: u32,
 }),
+/// Lazy code/data from an earlier update which must be written again.
+pending_lazy: std.ArrayList(Node.LazyMapRef),
 pending_uavs: std.ArrayList(Node.UavMapIndex),
 symbol_relocs: std.ArrayList(SymbolReloc),
 got_relocs: std.ArrayList(GotReloc),
@@ -3020,7 +3024,9 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
     try elf.ensureUnusedSymbolCapacity(1, .all_local);
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.lazy.getPtr(lazy.kind).map.ensureUnusedCapacity(gpa, 1);
+    try elf.pending_lazy.ensureUnusedCapacity(gpa, 1);
 
+    const zcu = elf.base.comp.zcu.?;
     const gop = elf.lazy.getPtr(lazy.kind).map.getOrPutAssumeCapacity(lazy.ty);
     if (!gop.found_existing) {
         const shndx: Section.Index, const sym_type: std.elf.STT = switch (lazy.kind) {
@@ -3045,12 +3051,22 @@ fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.Symbol
             }),
             .first_symbol_reloc = .none,
             .first_got_reloc = .none,
+            .generation = zcu.link_generation,
         };
         elf.nodes.appendAssumeCapacity(switch (lazy.kind) {
             .code => .{ .lazy_code = @fromBackingInt(@intCast(gop.index)) },
             .const_data => .{ .lazy_const_data = @fromBackingInt(@intCast(gop.index)) },
         });
         elf.synth_prog_node.increaseEstimatedTotalItems(1);
+    } else if (gop.value_ptr.generation != zcu.link_generation) {
+        gop.value_ptr.generation = zcu.link_generation;
+        // Like a UAV: whoever refers to this was analyzed again, and the same enum type can have its
+        // tags in another order or with other values. What belongs to an error set never changes, and
+        // the names of all errors are written by `updateErrorData`.
+        if (Type.fromInterned(lazy.ty).zigTypeTag(zcu) == .@"enum") {
+            elf.synth_prog_node.increaseEstimatedTotalItems(1);
+            elf.pending_lazy.appendAssumeCapacity(.{ .kind = lazy.kind, .index = @intCast(gop.index) });
+        }
     }
     const s: Symbol.Id = .local(gop.value_ptr.lsi);
     return s.toTypeErased();
@@ -3452,6 +3468,7 @@ fn create(
             .map = .empty,
             .pending_index = 0,
         }),
+        .pending_lazy = .empty,
         .pending_uavs = .empty,
         .symbol_relocs = .empty,
         .got_relocs = .empty,
@@ -3499,6 +3516,7 @@ pub fn deinit(elf: *Elf) void {
     elf.navs.deinit(gpa);
     elf.uavs.deinit(gpa);
     for (&elf.lazy.values) |*lazy| lazy.map.deinit(gpa);
+    elf.pending_lazy.deinit(gpa);
     elf.pending_uavs.deinit(gpa);
     elf.symbol_relocs.deinit(gpa);
     elf.got_relocs.deinit(gpa);
@@ -7785,6 +7803,7 @@ pub fn idle(elf: *Elf, tid: Zcu.PerThread.Id) link.Error!bool {
     defer elf.mf.nodes_lock.unlock();
 
     assert(elf.pending_uavs.items.len == 0);
+    assert(elf.pending_lazy.items.len == 0);
     for (&elf.lazy.values) |*lazy| {
         assert(lazy.pending_index == lazy.map.count());
     }
@@ -7953,8 +7972,9 @@ fn idleProgNode(
             const ip = &elf.base.comp.zcu.?.intern_pool;
             break :name ip.getNav(nmi.navIndex(elf)).fqn.toSlice(ip);
         },
-        .uav => |umi| std.fmt.bufPrint(&name, "{f}", .{
-            Value.fromInterned(umi.uavValue(elf)).fmtValue(.{ .zcu = elf.base.comp.zcu.?, .tid = tid }),
+        // Not its value: it can be left over from an earlier update and not fit its type any more.
+        .uav => |umi| std.fmt.bufPrint(&name, "constant of type {f}", .{
+            Value.fromInterned(umi.uavValue(elf)).typeOf(elf.base.comp.zcu.?).fmt(.{ .zcu = elf.base.comp.zcu.?, .tid = tid }),
         }) catch &name,
     }, 0);
 }
@@ -7964,18 +7984,23 @@ fn genPending(elf: *Elf, pt: Zcu.PerThread) Error!void {
     pending: while (true) {
         if (elf.pending_uavs.pop()) |umi| {
             var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
-            const prog_name = std.mem.print(&prog_name_buf, "{f}", .{
-                Value.fromInterned(umi.uavValue(elf)).fmtValue(pt),
+            const prog_name = std.mem.print(&prog_name_buf, "constant of type {f}", .{
+                Value.fromInterned(umi.uavValue(elf)).typeOf(zcu).fmt(pt),
             }) catch &prog_name_buf;
             const prog_node = elf.const_prog_node.start(prog_name, 0);
             defer prog_node.end();
             try elf.genUav(pt, umi);
             continue :pending;
         }
-        var lazy_it = elf.lazy.iterator();
-        while (lazy_it.next()) |lazy| if (lazy.value.pending_index < lazy.value.map.count()) {
-            const lmr: Node.LazyMapRef = .{ .kind = lazy.key, .index = lazy.value.pending_index };
-            lazy.value.pending_index += 1;
+        const pending_lazy: ?Node.LazyMapRef = elf.pending_lazy.pop() orelse new: {
+            var lazy_it = elf.lazy.iterator();
+            while (lazy_it.next()) |lazy| if (lazy.value.pending_index < lazy.value.map.count()) {
+                defer lazy.value.pending_index += 1;
+                break :new .{ .kind = lazy.key, .index = lazy.value.pending_index };
+            };
+            break :new null;
+        };
+        if (pending_lazy) |lmr| {
             const lazy_ty: Type = .fromInterned(lmr.lazySymbol(elf).ty);
             var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
             const prog_name: []const u8 = switch (lazy_ty.zigTypeTag(zcu)) {
@@ -7990,7 +8015,7 @@ fn genPending(elf: *Elf, pt: Zcu.PerThread) Error!void {
             defer prog_node.end();
             try elf.genLazy(pt, lmr);
             continue :pending;
-        };
+        }
         break;
     }
 }

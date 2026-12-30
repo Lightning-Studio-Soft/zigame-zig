@@ -92,6 +92,17 @@ pub fn dependOnValueLayouts(sema: *Sema, val: Value, src: LazySrcLoc) SemaError!
     try dependOnLayouts(sema, &uses, src);
 }
 
+/// For a comptime-known value that comes into the current unit from outside of it. What analysis makes of
+/// the value can depend on the layout of its type, for example whether an argument exists at runtime.
+/// What code generation makes of it is up to `dependOnAirLayouts`.
+pub fn dependOnTypeLayout(sema: *Sema, ty: Type, src: LazySrcLoc) SemaError!void {
+    if (!sema.pt.zcu.comp.config.incremental) return;
+    var uses: LayoutUses = .empty;
+    defer uses.deinit(sema.gpa);
+    try uses.addType(sema.gpa, sema.pt.zcu, ty);
+    try dependOnLayouts(sema, &uses, src);
+}
+
 /// Like `dependOnValueLayouts`, for the code of the current function, which must be complete.
 pub fn dependOnAirLayouts(sema: *Sema, air: *const Air, src: LazySrcLoc) SemaError!void {
     if (!sema.pt.zcu.comp.config.incremental) return;

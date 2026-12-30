@@ -15881,7 +15881,10 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     const src = block.nodeOffset(src_node);
 
     const capture_ty = switch (captures.get(ip)[extended.small].unwrap()) {
-        .@"comptime" => |index| return Air.internedToRef(index),
+        .@"comptime" => |index| {
+            try sema.dependOnTypeLayout(Value.fromInterned(index).typeOf(zcu), src);
+            return Air.internedToRef(index);
+        },
         .runtime => |index| index,
         .nav_val => |nav| return sema.analyzeNavVal(block, src, nav),
         .nav_ref => |nav| return sema.analyzeNavRef(block, src, nav),
@@ -34859,6 +34862,7 @@ pub const type_resolution = @import("Sema/type_resolution.zig");
 pub const ensureLayoutResolved = type_resolution.ensureLayoutResolved;
 pub const dependOnValueLayouts = type_resolution.dependOnValueLayouts;
 pub const dependOnAirLayouts = type_resolution.dependOnAirLayouts;
+pub const dependOnTypeLayout = type_resolution.dependOnTypeLayout;
 pub const useLayout = type_resolution.useLayout;
 pub const ensureStructDefaultsResolved = type_resolution.ensureStructDefaultsResolved;
 
@@ -35239,6 +35243,9 @@ pub fn setTypeName(
                     };
 
                     if (arg_i != 0) w.writeByte(',') catch return error.OutOfMemory;
+
+                    // A pointer is printed with the field it points to, which its offset says.
+                    try sema.dependOnValueLayouts(arg_val, block.nodeOffset(.zero));
 
                     // Limiting the depth here helps avoid type names getting too long, which
                     // in turn helps to avoid unreasonably long symbol names for namespaced
