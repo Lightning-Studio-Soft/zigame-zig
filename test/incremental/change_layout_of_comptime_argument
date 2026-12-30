@@ -1,0 +1,51 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const Item = @import("item.zig").Item;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try print(&stdout_writer.interface);
+}
+// An instance for a value of the earlier definition stays behind when the fields change. Nothing calls it
+// any more, and its value does not fit `Item`.
+noinline fn ofArgument(comptime item: Item) u32 {
+    return item.last;
+}
+noinline fn ofTuple(args: anytype) u32 {
+    return last(args[0]);
+}
+noinline fn last(items: []const Item) u32 {
+    return items[items.len - 1].last;
+}
+const Choice = union(enum) { none, item: Item };
+noinline fn ofUnion(comptime choice: Choice) u32 {
+    return switch (choice) {
+        .none => 0,
+        .item => |item| item.last,
+    };
+}
+fn print(w: *std.Io.Writer) !void {
+    try w.print("{d} {d} {d}\n", .{
+        ofArgument(.{ .last = 7 }),
+        ofTuple(.{@as([]const Item, &.{ .{ .last = 1 }, .{ .last = 8 } })}),
+        ofUnion(.{ .item = .{ .last = 9 } }),
+    });
+}
+#file=item.zig
+pub const Item = struct { last: u32 };
+#expect_stdout="7 8 9\n"
+
+#update=more fields
+#file=item.zig
+pub const Item = struct { room: [50]u8 = undefined, name: []const u8 = "abc", last: u32 };
+#expect_stdout="7 8 9\n"
+
+#update=a field gets another type
+#file=item.zig
+pub const Item = struct { room: [2]u64 = undefined, name: []const u8 = "abc", last: u32 };
+#expect_stdout="7 8 9\n"
+
+#update=fewer fields
+#file=item.zig
+pub const Item = struct { last: u32 };
+#expect_stdout="7 8 9\n"

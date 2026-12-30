@@ -1,0 +1,52 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const Item = @import("item.zig").Item;
+const Kind = @import("item.zig").Kind;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try print(&stdout_writer.interface);
+}
+// What these work out is a number or an error. Nothing in the result names the type it came from.
+const item: Item = .{};
+const Kept = @TypeOf(.{@as([*]const u8, @ptrCast(&item))});
+fn atEight(comptime K: type) u32 {
+    return @as(*const u32, @ptrCast(@alignCast(@as(K, undefined)[0] + 8))).*;
+}
+const at_eight = atEight(Kept);
+noinline fn distance(args: anytype) usize {
+    return @as([*]const u8, @ptrCast(args[1])) - @as([*]const u8, @ptrCast(args[0]));
+}
+noinline fn number(comptime kind: anytype) u32 {
+    return switch (kind) {
+        .one => 1,
+        .two => 2,
+    };
+}
+fn print(w: *std.Io.Writer) !void {
+    try w.print("{d} {d} {d}\n", .{ at_eight, distance(.{ &item.room, &item.count }), number(Kind.two) });
+}
+#file=item.zig
+pub const Item = extern struct { room: [2]u32 = @splat(1), count: u32 = 3 };
+pub const Kind = enum { one, two };
+#expect_stdout="3 8 2\n"
+
+#update=a field moves
+#file=item.zig
+pub const Item = extern struct { room: [50]u32 = @splat(1), count: u32 = 3 };
+pub const Kind = enum { one, two };
+#expect_stdout="1 200 2\n"
+
+#update=the enum gets a tag
+#file=item.zig
+pub const Item = extern struct { room: [50]u32 = @splat(1), count: u32 = 3 };
+pub const Kind = enum { one, two, three };
+#expect_error=main.zig:19:12: error: switch must handle all possibilities
+#expect_error=item.zig:2:35: note: unhandled enumeration value: 'three'
+#expect_error=item.zig:2:18: note: enum 'item.Kind' declared here
+
+#update=back to the start
+#file=item.zig
+pub const Item = extern struct { room: [2]u32 = @splat(1), count: u32 = 3 };
+pub const Kind = enum { one, two };
+#expect_stdout="3 8 2\n"

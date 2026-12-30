@@ -13,6 +13,7 @@ const Zcu = @import("Zcu.zig");
 const log = std.log.scoped(.Type);
 const target_util = @import("target.zig");
 const InternPool = @import("InternPool.zig");
+const LayoutCheck = @import("LayoutCheck.zig");
 const Alignment = InternPool.Alignment;
 const Zir = std.zig.Zir;
 const Type = @This();
@@ -936,42 +937,6 @@ pub fn ptrAddressSpace(ty: Type, zcu: *const Zcu) std.lang.AddressSpace {
         .opt_type => |child| zcu.intern_pool.indexToKey(child).ptr_type.flags.address_space,
         else => unreachable,
     };
-}
-
-/// Whether a value of type `ty` can be lowered differently after a layout changes although it is the
-/// same interned value. `false` for the many constants that are only text or numbers.
-pub fn canDependOnLayout(ty: Type, zcu: *const Zcu) bool {
-    const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .int_type, .simple_type, .error_set_type, .inferred_error_set_type, .func_type, .opaque_type => false,
-        .array_type => |array| fromInterned(array.child).canDependOnLayout(zcu),
-        .vector_type => |vector| fromInterned(vector.child).canDependOnLayout(zcu),
-        .opt_type => |child| fromInterned(child).canDependOnLayout(zcu),
-        // A pointer into a struct is the struct's address and the field's offset.
-        else => true,
-    };
-}
-
-/// Adds the struct, union and enum types which a value of type `ty` holds to `layouts`. Those inside
-/// another of them are left out: a layout is resolved again whenever one inside it is.
-pub fn collectLayouts(
-    ty: Type,
-    zcu: *const Zcu,
-    gpa: Allocator,
-    layouts: *std.array_hash_map.Auto(InternPool.Index, void),
-) Allocator.Error!void {
-    const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type, .union_type, .enum_type => try layouts.put(gpa, ty.toIntern(), {}),
-        .array_type => |array| try fromInterned(array.child).collectLayouts(zcu, gpa, layouts),
-        .vector_type => |vector| try fromInterned(vector.child).collectLayouts(zcu, gpa, layouts),
-        .opt_type => |child| try fromInterned(child).collectLayouts(zcu, gpa, layouts),
-        .error_union_type => |error_union| try fromInterned(error_union.payload_type).collectLayouts(zcu, gpa, layouts),
-        .tuple_type => |tuple| for (tuple.types.get(ip)) |field_ty| {
-            try fromInterned(field_ty).collectLayouts(zcu, gpa, layouts);
-        },
-        else => {},
-    }
 }
 
 /// Never returns `.none`. Asserts that the layout of `ty` is resolved.
@@ -3331,14 +3296,17 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
         .struct_type => {
             assert(zcu.intern_pool.loadStructType(ty.toIntern()).want_layout);
             zcu.assertUpToDate(.wrap(.{ .type_layout = ty.toIntern() }));
+            LayoutCheck.asked(ty, zcu);
         },
         .union_type => {
             assert(zcu.intern_pool.loadUnionType(ty.toIntern()).want_layout);
             zcu.assertUpToDate(.wrap(.{ .type_layout = ty.toIntern() }));
+            LayoutCheck.asked(ty, zcu);
         },
         .enum_type => {
             assert(zcu.intern_pool.loadEnumType(ty.toIntern()).want_layout);
             zcu.assertUpToDate(.wrap(.{ .type_layout = ty.toIntern() }));
+            LayoutCheck.asked(ty, zcu);
         },
 
         // values, not types

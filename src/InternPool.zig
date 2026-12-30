@@ -3077,6 +3077,11 @@ pub const Key = union(enum) {
                 if (a_info.ty != b_info.ty) return false;
 
                 const len = ip.aggregateTypeLen(a_info.ty);
+                // A struct value made before its type got more fields is not equal to a current one.
+                for ([2]Key.Aggregate.Storage{ a_info.storage, b_info.storage }) |storage| switch (storage) {
+                    .elems => |elems| if (elems.len < len) return false,
+                    .bytes, .repeated_elem => {},
+                };
                 const StorageTag = @typeInfo(Key.Aggregate.Storage).@"union".tag_type.?;
                 if (@as(StorageTag, a_info.storage) != @as(StorageTag, b_info.storage)) {
                     for (0..@intCast(len)) |elem_index| {
@@ -4307,9 +4312,9 @@ pub const Index = enum(u32) {
         union_value: struct { data: *Key.Union },
         bytes: struct { data: *Bytes },
         aggregate: struct {
-            const @"data.ty.data.len orelse data.ty.data.fields_len" = opaque {};
+            const @"data.elems_len" = opaque {};
             data: *Tag.Aggregate,
-            @"trailing.element_values.len": *@"data.ty.data.len orelse data.ty.data.fields_len",
+            @"trailing.element_values.len": *@"data.elems_len",
             trailing: struct { element_values: []Index },
         },
         repeated: struct { data: *Repeated },
@@ -5389,7 +5394,7 @@ pub const Tag = enum(u8) {
             .summary = .@"@as({.payload.ty%summary}, .{...})",
             .payload = Aggregate,
             .trailing = struct { elements: []Index },
-            .config = .{ .@"trailing.elements.len" = .@"payload.ty.payload.fields_len" },
+            .config = .{ .@"trailing.elements.len" = .@"payload.elems_len" },
         },
         .repeated = .{ .summary = .@"@as({.payload.ty%summary}, @splat({.payload.elem_val%summary}))", .payload = Repeated },
         .bitpack = .{ .summary = .@"@as({.payload.ty%summary}, {})", .payload = Key.Bitpack },
@@ -5439,11 +5444,13 @@ pub const Tag = enum(u8) {
     };
 
     /// Trailing:
-    /// 0. element: Index for each len
-    /// len is determined by the aggregate type.
+    /// 0. element: Index for each elems_len
     pub const Aggregate = struct {
         /// The type of the aggregate.
         ty: Index,
+        /// Including the sentinel. This is the length that the type had when the value was made: a
+        /// struct type can get another number of fields in a later incremental update.
+        elems_len: u32,
     };
 
     /// Trailing:
@@ -6871,8 +6878,7 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
         .aggregate => {
             const extra_list = unwrapped_index.getExtra(ip);
             const extra = extraDataTrail(extra_list, Tag.Aggregate, data);
-            const len: u32 = @intCast(ip.aggregateTypeLenIncludingSentinel(extra.data.ty));
-            const fields: []const Index = @ptrCast(extra_list.view().items(.@"0")[extra.end..][0..len]);
+            const fields: []const Index = @ptrCast(extra_list.view().items(.@"0")[extra.end..][0..extra.data.elems_len]);
             return .{ .aggregate = .{
                 .ty = extra.data.ty,
                 .storage = .{ .elems = fields },
@@ -7963,6 +7969,7 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                 .tag = .aggregate,
                 .data = addExtraAssumeCapacity(extra, Tag.Aggregate{
                     .ty = aggregate.ty,
+                    .elems_len = @intCast(aggregate.storage.elems.len + @intFromBool(sentinel != .none)),
                 }),
             });
             extra.appendSliceAssumeCapacity(.{@ptrCast(aggregate.storage.elems)});
@@ -10864,8 +10871,7 @@ fn dumpStatsFallible(ip: *const InternPool, w: *Io.Writer, arena: Allocator) !vo
                 },
                 .aggregate => b: {
                     const info = extraData(extra_list, Tag.Aggregate, data);
-                    const fields_len: u32 = @intCast(ip.aggregateTypeLenIncludingSentinel(info.ty));
-                    break :b @sizeOf(Tag.Aggregate) + (@sizeOf(Index) * fields_len);
+                    break :b @sizeOf(Tag.Aggregate) + (@sizeOf(Index) * info.elems_len);
                 },
                 .repeated => @sizeOf(Repeated),
 

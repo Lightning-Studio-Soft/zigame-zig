@@ -32,8 +32,8 @@ pub fn castMemory(
         return val;
     }
 
-    val_ty.assertHasLayout(zcu);
-    dest_ty.assertHasLayout(zcu);
+    try sema.useLayout(val_ty);
+    try sema.useLayout(dest_ty);
 
     var unpack: UnpackValueBytes = .{
         .pt = pt,
@@ -71,8 +71,8 @@ pub fn spliceMemory(
     const val_ty = val.typeOf(zcu);
     const splice_val_ty = splice_val.typeOf(zcu);
 
-    val_ty.assertHasLayout(zcu);
-    splice_val_ty.assertHasLayout(zcu);
+    try sema.useLayout(val_ty);
+    try sema.useLayout(splice_val_ty);
 
     var unpack: UnpackValueBytes = .{
         .pt = pt,

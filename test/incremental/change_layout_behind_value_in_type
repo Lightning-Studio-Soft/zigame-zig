@@ -1,0 +1,69 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const Item = @import("item.zig").Item;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try print(&stdout_writer.interface);
+}
+var item: Item = undefined;
+var running: u32 = 9;
+noinline fn set(to: *Item) void {
+    to.* = .{ .room = undefined, .count = 3, .other = 4, .name = "abcd".* };
+}
+noinline fn at(place: *const u32) u32 {
+    return place.*;
+}
+// None of these functions says anything about `Item`: the pointer comes out of the type of the argument.
+noinline fn ofTuple(args: anytype) u32 {
+    return at(args[0]);
+}
+noinline fn ofStruct(args: anytype) u32 {
+    return at(args.from) * 10 + at(args.deeper[0]);
+}
+noinline fn ofType(comptime T: type) u32 {
+    const both: T = undefined;
+    return at(both[1]);
+}
+const declared = .{ &item.count, .{ .deeper = &item.other } };
+noinline fn ofDeclared() u32 {
+    return at(declared[0]) * 10 + at(declared[1].deeper);
+}
+fn WithDefault(comptime from: *u32) type {
+    return @Struct(.auto, null, &.{"from"}, &.{*u32}, &.{.{ .default_value_ptr = @ptrCast(&from) }});
+}
+const Made = WithDefault(&item.count);
+noinline fn ofDefault() u32 {
+    const made: Made = .{};
+    return at(made.from);
+}
+fn print(w: *std.Io.Writer) !void {
+    set(&item);
+    try w.print("{d} {d} {d} {d} {d}\n", .{
+        ofTuple(.{&item.count}),
+        ofStruct(.{ .from = &item.other, .deeper = .{&item.count} }),
+        ofType(@TypeOf(.{ &item.count, &item.other })),
+        ofDeclared(),
+        ofDefault(),
+    });
+    // The arguments of a format are such a tuple.
+    try w.print("{s} {d} {d}\n", .{ &item.name, running, item.count });
+}
+#file=item.zig
+pub const Item = struct { room: [1]u64, count: u32, other: u32, name: [4]u8 };
+#expect_stdout="3 43 4 34 3\nabcd 9 3\n"
+
+#update=the struct pointed into grows
+#file=item.zig
+pub const Item = struct { room: [50]u64, count: u32, other: u32, name: [4]u8 };
+#expect_stdout="3 43 4 34 3\nabcd 9 3\n"
+
+#update=its fields change places
+#file=item.zig
+pub const Item = struct { name: [4]u8, room: [50]u64, other: u32, count: u32 };
+#expect_stdout="3 43 4 34 3\nabcd 9 3\n"
+
+#update=and shrinks again
+#file=item.zig
+pub const Item = struct { room: [1]u64, count: u32, other: u32, name: [4]u8 };
+#expect_stdout="3 43 4 34 3\nabcd 9 3\n"

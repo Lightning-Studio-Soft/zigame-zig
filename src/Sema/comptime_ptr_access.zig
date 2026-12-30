@@ -365,6 +365,12 @@ fn loadComptimePtrInner(
         },
     };
 
+    // What is at an offset in `base_val` depends on its layout. The pointer can come from another unit,
+    // so this one may not have asked for that layout yet.
+    if (base_val.typeOf(zcu).zigTypeTag(zcu) != .@"fn") {
+        try sema.ensureLayoutResolved(base_val.typeOf(zcu), src, .ptr_access);
+    }
+
     if (ptr.byte_offset == 0) {
         if (load_ty.zigTypeTag(zcu) != .array or array_offset == 0) {
             if (.ok == try sema.coerceInMemoryAllowed(

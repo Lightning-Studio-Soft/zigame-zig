@@ -13,6 +13,7 @@ const codegen = @import("../codegen.zig");
 const Compilation = @import("../Compilation.zig");
 const Dwarf = @import("Dwarf.zig");
 const InternPool = @import("../InternPool.zig");
+const LayoutUses = @import("../LayoutUses.zig");
 const link = @import("../link.zig");
 const MappedFile = @import("MappedFile.zig");
 const target_util = @import("../target.zig");
@@ -6504,7 +6505,7 @@ pub fn lowerUav(
         const generation = &coff.uav_generations.items[@backingInt(umi)];
         if (generation.* != zcu.link_generation) {
             generation.* = zcu.link_generation;
-            if (Value.fromInterned(uav_val).typeOf(zcu).canDependOnLayout(zcu)) break :update true;
+            if (LayoutUses.canChangeValue(zcu, Value.fromInterned(uav_val).typeOf(zcu))) break :update true;
         }
         break :update Alignment.compare(.fromIp(uav_align), .gt, existing_ni.alignment(&coff.mf));
     };

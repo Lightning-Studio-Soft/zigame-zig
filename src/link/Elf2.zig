@@ -11,6 +11,7 @@ const log = std.log.scoped(.link);
 const codegen = @import("../codegen.zig");
 const Compilation = @import("../Compilation.zig");
 const InternPool = @import("../InternPool.zig");
+const LayoutUses = @import("../LayoutUses.zig");
 const link = @import("../link.zig");
 const MappedFile = @import("MappedFile.zig");
 const target_util = @import("../target.zig");
@@ -5394,7 +5395,7 @@ fn uavMapIndex(
         // but if the layout of a type in it changed, its bytes are not.
         if (uav_gop.value_ptr.generation != zcu.link_generation) {
             uav_gop.value_ptr.generation = zcu.link_generation;
-            if (Value.fromInterned(uav_val).typeOf(zcu).canDependOnLayout(zcu)) {
+            if (LayoutUses.canChangeValue(zcu, Value.fromInterned(uav_val).typeOf(zcu))) {
                 elf.const_prog_node.increaseEstimatedTotalItems(1);
                 elf.pending_uavs.appendAssumeCapacity(umi);
             }

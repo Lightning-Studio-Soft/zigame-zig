@@ -3482,7 +3482,7 @@ fn resolveComptimeKnownAllocPtr(sema: *Sema, block: *Block, alloc: Air.Inst.Ref,
     const alloc_ty = resolved_alloc_ty orelse sema.typeOf(alloc);
     const ptr_info = alloc_ty.ptrInfo(zcu);
     const elem_ty: Type = .fromInterned(ptr_info.child);
-    elem_ty.assertHasLayout(zcu);
+    try sema.useLayout(elem_ty);
 
     const alloc_inst = alloc.toIndex() orelse return null;
     const comptime_info = sema.maybe_comptime_allocs.fetchRemove(alloc_inst) orelse return null;
@@ -3961,7 +3961,7 @@ fn zirResolveInferredAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
             }
             const final_elem_ty = try sema.resolvePeerTypes(block, ty_src, peer_vals, .none);
             // The layout of the peers is already resolved, so the layout of `final_elem_ty` is too.
-            final_elem_ty.assertHasLayout(zcu);
+            try sema.useLayout(final_elem_ty);
 
             const final_ptr_ty = try pt.ptrType(.{
                 .child = final_elem_ty.toIntern(),
@@ -4193,7 +4193,7 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
 fn optEuBasePtrInit(sema: *Sema, block: *Block, ptr: Air.Inst.Ref, src: LazySrcLoc) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    sema.typeOf(ptr).childType(zcu).assertHasLayout(zcu);
+    try sema.useLayout(sema.typeOf(ptr).childType(zcu));
     var base_ptr = ptr;
     while (true) switch (sema.typeOf(base_ptr).childType(zcu).zigTypeTag(zcu)) {
         .error_union => base_ptr = try sema.analyzeErrUnionPayloadPtr(block, src, base_ptr, false, true),
@@ -5492,7 +5492,7 @@ fn resolveAnalyzedBlock(
     // to emit a jump instruction to after the block when it encounters the break.
     try parent_block.instructions.append(gpa, merges.block_inst);
     const resolved_ty = try sema.resolvePeerTypes(parent_block, src, merges.results.items, .{ .override = merges.src_locs.items });
-    resolved_ty.assertHasLayout(zcu);
+    try sema.useLayout(resolved_ty);
     // TODO add note "missing else causes void value"
 
     const type_src = src; // TODO: better source location
@@ -5657,6 +5657,7 @@ fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
     if (ptr_info.byte_offset != 0) {
         return sema.fail(block, ptr_src, "TODO: export pointer in middle of value", .{});
     }
+    try sema.dependOnValueLayouts(ptr_val, src);
     try sema.exports.append(zcu.gpa, .{
         .opts = options,
         .src = src,
@@ -7990,7 +7991,7 @@ fn analyzeOptionalPayloadPtr(
     assert(optional_ptr_ty.zigTypeTag(zcu) == .pointer);
 
     const opt_type = optional_ptr_ty.childType(zcu);
-    opt_type.assertHasLayout(zcu);
+    try sema.useLayout(opt_type);
     if (opt_type.zigTypeTag(zcu) != .optional) {
         return sema.failWithExpectedOptionalType(block, src, opt_type);
     }
@@ -8189,7 +8190,7 @@ fn analyzeErrUnionPayloadPtr(
     }
 
     const err_union_ty = operand_ty.childType(zcu);
-    err_union_ty.assertHasLayout(zcu);
+    try sema.useLayout(err_union_ty);
     const payload_ty = err_union_ty.errorUnionPayload(zcu);
     const operand_pointer_ty = try pt.ptrType(.{
         .child = payload_ty.toIntern(),
@@ -9437,7 +9438,7 @@ fn zirBitcast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
         return sema.fail(block, operand_src, "cannot @bitCast from '{f}'", .{operand_ty.fmt(pt)});
     }
 
-    operand_ty.assertHasLayout(zcu);
+    try sema.useLayout(operand_ty);
     try sema.ensureLayoutResolved(dest_ty, src, .init);
 
     const operand_bits = operand_ty.bitSize(zcu);
@@ -9489,7 +9490,7 @@ fn zirBackingInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
 
     const operand = sema.resolveInst(inst_data.operand);
     const operand_ty = sema.typeOf(operand);
-    operand_ty.assertHasLayout(zcu);
+    try sema.useLayout(operand_ty);
     const int_backed_ref: Air.Inst.Ref = ref: switch (operand_ty.zigTypeTag(zcu)) {
         .@"enum" => operand,
         .@"union" => {
@@ -9576,7 +9577,7 @@ fn zirFromBackingInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileEr
 
     // Type has already been validated and layout-resolved by `zirFromBackingIntArgTy`.
     const dest_ty = try sema.resolveDestType(block, .unneeded, extra.lhs, .remove_eu_opt, undefined);
-    dest_ty.assertHasLayout(zcu);
+    try sema.useLayout(dest_ty);
 
     const operand = sema.resolveInst(extra.rhs);
     const backing_int_ref = try sema.coerce(block, dest_ty.backingIntType(zcu), operand, operand_src);
@@ -10099,7 +10100,7 @@ fn analyzeSwitchBlock(
             .{ raw_operand, .none };
 
         const operand_ty = sema.typeOf(val);
-        operand_ty.assertHasLayout(zcu);
+        try sema.useLayout(operand_ty);
         const maybe_operand_opv = try operand_ty.onePossibleValue(pt);
         const init_cond: Air.Inst.Ref, const item_ty: Type = init: {
             if (operand_ty.zigTypeTag(zcu) == .@"union" and
@@ -10113,7 +10114,7 @@ fn analyzeSwitchBlock(
                 operand_ty,
             };
         };
-        item_ty.assertHasLayout(zcu);
+        try sema.useLayout(item_ty);
 
         if (zir_switch.has_continue and !block.isComptime()) {
             const operand_alloc: Air.Inst.Ref = if (zir_switch.any_maybe_runtime_capture and
@@ -11202,7 +11203,7 @@ fn validateSwitchBlock(
             => break :item_ty operand_ty,
 
             .@"union" => {
-                operand_ty.assertHasLayout(zcu);
+                try sema.useLayout(operand_ty);
                 const union_obj = ip.loadUnionType(operand_ty.toIntern());
                 switch (union_obj.tag_usage) {
                     .tagged => break :item_ty .fromInterned(union_obj.enum_tag_type),
@@ -11220,7 +11221,7 @@ fn validateSwitchBlock(
             },
 
             .@"struct" => {
-                operand_ty.assertHasLayout(zcu);
+                try sema.useLayout(operand_ty);
                 if (operand_ty.containerLayout(zcu) == .@"packed") break :item_ty operand_ty;
                 return sema.failWithOwnedErrorMsg(block, msg: {
                     const msg = try sema.errMsg(operand_src, "switch on non-packed struct", .{});
@@ -11300,6 +11301,8 @@ fn validateSwitchBlock(
 
     const else_case = zir_switch.else_case orelse undefined;
 
+    // The operand can be comptime-known and come from another unit.
+    try sema.useLayout(item_ty);
     switch (item_ty.zigTypeTag(zcu)) {
         .@"enum" => {
             seen.enum_fields = try arena.alloc(?LazySrcLoc, item_ty.enumFieldCount(zcu));
@@ -15220,7 +15223,7 @@ fn analyzePtrArithmetic(
     } else null;
 
     const elem_ty: Type = .fromInterned(ptr_info.child);
-    elem_ty.assertHasLayout(zcu);
+    try sema.useLayout(elem_ty);
 
     switch (elem_ty.classify(zcu)) {
         .no_possible_value, .one_possible_value => {
@@ -15878,11 +15881,7 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     const src = block.nodeOffset(src_node);
 
     const capture_ty = switch (captures.get(ip)[extended.small].unwrap()) {
-        .@"comptime" => |index| {
-            // The capture was evaluated outside of this declaration.
-            try sema.ensureValueLayoutsResolved(.fromInterned(index), src);
-            return Air.internedToRef(index);
-        },
+        .@"comptime" => |index| return Air.internedToRef(index),
         .runtime => |index| index,
         .nav_val => |nav| return sema.analyzeNavVal(block, src, nav),
         .nav_ref => |nav| return sema.analyzeNavRef(block, src, nav),
@@ -18599,7 +18598,7 @@ fn structInitEmpty(
     const zcu = pt.zcu;
     const gpa = sema.gpa;
     // This logic must be synchronized with that in `zirStructInit`.
-    struct_ty.assertHasLayout(zcu);
+    try sema.useLayout(struct_ty);
 
     // The init values to use for the struct instance.
     const field_inits = try gpa.alloc(Air.Inst.Ref, struct_ty.structFieldCount(zcu));
@@ -18641,7 +18640,7 @@ fn zirUnionInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     if (union_ty.zigTypeTag(pt.zcu) != .@"union") {
         return sema.fail(block, ty_src, "expected union type, found '{f}'", .{union_ty.fmt(pt)});
     }
-    union_ty.assertHasLayout(zcu); // from a previous `field_type_ref` instruction
+    try sema.useLayout(union_ty); // from a previous `field_type_ref` instruction
     const field_name = try sema.resolveConstStringIntern(block, field_src, extra.field_name, .{ .simple = .union_field_names });
     const field_index = try sema.unionFieldIndex(block, union_ty, field_name, field_src);
     const field_ty: Type = .fromInterned(zcu.typeToUnion(union_ty).?.field_types.get(ip)[field_index]);
@@ -19521,7 +19520,7 @@ fn fieldType(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    aggregate_ty.assertHasLayout(zcu);
+    try sema.useLayout(aggregate_ty);
     var cur_ty = aggregate_ty;
     while (true) {
         switch (cur_ty.zigTypeTag(zcu)) {
@@ -25602,7 +25601,7 @@ pub fn validateVarType(
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    var_ty.assertHasLayout(zcu);
+    try sema.useLayout(var_ty);
     if (is_extern) {
         if (!var_ty.validateExtern(.other, zcu)) {
             const msg = msg: {
@@ -25680,7 +25679,7 @@ fn explainWhyTypeIsComptime(
         .type => try sema.errNote(src, msg, "types are not available at runtime", .{}),
 
         .@"struct" => if (zcu.typeToStruct(ty)) |struct_type| {
-            ty.assertHasLayout(zcu);
+            try sema.useLayout(ty);
             for (0..struct_type.field_types.len) |i| {
                 const field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[i]);
                 if (!field_ty.comptimeOnly(zcu)) continue;
@@ -26987,7 +26986,7 @@ fn structFieldPtr(
     const ip = &zcu.intern_pool;
 
     assert(struct_ty.zigTypeTag(zcu) == .@"struct");
-    struct_ty.assertHasLayout(zcu);
+    try sema.useLayout(struct_ty);
 
     const field_index: u32 = if (struct_ty.isTuple(zcu)) field_index: {
         if (field_name.eqlSlice("len", ip)) {
@@ -27019,7 +27018,7 @@ fn structFieldPtrByIndex(
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    struct_ty.assertHasLayout(zcu);
+    try sema.useLayout(struct_ty);
     const struct_ptr_ty = sema.typeOf(struct_ptr);
 
     if (struct_ty.structFieldIsComptime(field_index, zcu)) {
@@ -27050,7 +27049,7 @@ fn structFieldVal(
     const ip = &zcu.intern_pool;
     assert(struct_ty.zigTypeTag(zcu) == .@"struct");
     assert(sema.typeOf(struct_byval).toIntern() == struct_ty.toIntern());
-    struct_ty.assertHasLayout(zcu);
+    try sema.useLayout(struct_ty);
 
     switch (ip.indexToKey(struct_ty.toIntern())) {
         .struct_type => {
@@ -27168,7 +27167,7 @@ fn unionFieldPtr(
     const ip = &zcu.intern_pool;
 
     assert(union_ty.zigTypeTag(zcu) == .@"union");
-    union_ty.assertHasLayout(zcu);
+    try sema.useLayout(union_ty);
 
     const union_obj = zcu.typeToUnion(union_ty).?;
     const tag_ty: Type = .fromInterned(union_obj.enum_tag_type);
@@ -27266,7 +27265,7 @@ fn unionFieldVal(
     const ip = &zcu.intern_pool;
     assert(union_ty.zigTypeTag(zcu) == .@"union");
     assert(sema.typeOf(union_byval).toIntern() == union_ty.toIntern());
-    union_ty.assertHasLayout(zcu);
+    try sema.useLayout(union_ty);
 
     const union_obj = zcu.typeToUnion(union_ty).?;
     const field_index = try sema.unionFieldIndex(block, union_ty, field_name, field_name_src);
@@ -27373,7 +27372,7 @@ fn elemPtrOneLayerOnly(
     assert(indexable_ty.isIndexable(zcu));
     assert(indexable_ty.zigTypeTag(zcu) == .pointer);
     const child_ty = indexable_ty.childType(zcu);
-    child_ty.assertHasLayout(zcu);
+    try sema.useLayout(child_ty);
 
     switch (indexable_ty.ptrSize(zcu)) {
         .slice => return sema.elemPtrSlice(block, src, indexable_src, indexable, elem_index_src, elem_index, oob_safety),
@@ -27779,7 +27778,7 @@ fn elemPtrArray(
         break :o index;
     } else null;
 
-    array_ty.assertHasLayout(zcu);
+    try sema.useLayout(array_ty);
     const elem_ptr_ty = try array_ptr_ty.elemPtrType(maybe_index, pt);
 
     if (maybe_undef_array_ptr_val) |array_ptr_val| {
@@ -27829,7 +27828,7 @@ fn elemValSlice(
     const slice_sent = slice_ty.sentinel(zcu) != null;
     const elem_ty = slice_ty.childType(zcu);
 
-    elem_ty.assertHasLayout(zcu);
+    try sema.useLayout(elem_ty);
 
     // slice must be defined since it can dereferenced as null
     const maybe_slice_val = try sema.resolveDefinedValue(block, slice_src, slice);
@@ -27887,7 +27886,7 @@ fn elemPtrSlice(
     assert(slice_ty.isSlice(zcu));
     const slice_sent = slice_ty.sentinel(zcu) != null;
     const elem_ty = slice_ty.childType(zcu);
-    elem_ty.assertHasLayout(zcu);
+    try sema.useLayout(elem_ty);
 
     const maybe_undef_slice_val = sema.resolveValue(slice);
     // The index must not be undefined since it can be out of bounds.
@@ -28004,7 +28003,7 @@ fn coerceExtra(
     const inst_ty = sema.typeOf(inst);
     const target = zcu.getTarget();
 
-    inst_ty.assertHasLayout(zcu);
+    try sema.useLayout(inst_ty);
     try sema.ensureLayoutResolved(dest_ty, inst_src, .coerce);
 
     // If the types are the same, we can return the operand.
@@ -30106,8 +30105,8 @@ fn bitCastUnchecked(
     const zcu = sema.pt.zcu;
     const old_ty = sema.typeOf(inst);
 
-    old_ty.assertHasLayout(zcu);
-    dest_ty.assertHasLayout(zcu);
+    try sema.useLayout(old_ty);
+    try sema.useLayout(dest_ty);
 
     assert(old_ty.hasBitRepresentation(zcu));
     assert(dest_ty.hasBitRepresentation(zcu));
@@ -30355,7 +30354,7 @@ fn coerceEnumToUnion(
     const ip = &zcu.intern_pool;
     const inst_ty = sema.typeOf(inst);
 
-    union_ty.assertHasLayout(zcu);
+    try sema.useLayout(union_ty);
 
     const union_obj = zcu.typeToUnion(union_ty).?;
     const enum_ty: Type = .fromInterned(union_obj.enum_tag_type);
@@ -30985,6 +30984,7 @@ fn maybeQueueFuncBodyAnalysis(sema: *Sema, block: *Block, src: LazySrcLoc, nav_i
     try sema.ensureNavResolved(block, src, nav_index, .type);
     const nav_ty: Type = .fromInterned(ip.getNav(nav_index).resolved.?.type);
     if (nav_ty.zigTypeTag(zcu) != .@"fn") return;
+    try sema.useLayout(nav_ty);
     if (!nav_ty.fnHasRuntimeBits(zcu)) return;
 
     try sema.ensureNavResolved(block, src, nav_index, .fully);
@@ -31273,7 +31273,7 @@ fn resolveIsNullFromType(
     ty: Type,
 ) CompileError!?bool {
     const zcu = sema.pt.zcu;
-    ty.assertHasLayout(zcu);
+    try sema.useLayout(ty);
 
     return switch (ty.zigTypeTag(zcu)) {
         else => false,
@@ -34126,7 +34126,7 @@ fn analyzeComptimeAlloc(
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    var_type.assertHasLayout(zcu);
+    try sema.useLayout(var_type);
 
     const ptr_type = try pt.ptrType(.{
         .child = var_type.toIntern(),
@@ -34857,7 +34857,9 @@ const ComptimeStoreResult = @import("Sema/comptime_ptr_access.zig").ComptimeStor
 
 pub const type_resolution = @import("Sema/type_resolution.zig");
 pub const ensureLayoutResolved = type_resolution.ensureLayoutResolved;
-pub const ensureValueLayoutsResolved = type_resolution.ensureValueLayoutsResolved;
+pub const dependOnValueLayouts = type_resolution.dependOnValueLayouts;
+pub const dependOnAirLayouts = type_resolution.dependOnAirLayouts;
+pub const useLayout = type_resolution.useLayout;
 pub const ensureStructDefaultsResolved = type_resolution.ensureStructDefaultsResolved;
 
 pub fn getStdLangType(sema: *Sema, src: LazySrcLoc, decl: Zcu.StdLangDecl) SemaError!Type {

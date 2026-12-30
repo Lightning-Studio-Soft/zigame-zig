@@ -1,16 +1,19 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const mem = std.mem;
+const Allocator = std.mem.Allocator;
 
 const Sema = @import("../Sema.zig");
 const Block = Sema.Block;
 const Type = @import("../Type.zig");
+const Air = @import("../Air.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
 const CompileError = Zcu.CompileError;
 const SemaError = Zcu.SemaError;
 const LazySrcLoc = Zcu.LazySrcLoc;
 const InternPool = @import("../InternPool.zig");
+const LayoutUses = @import("../LayoutUses.zig");
 const Alignment = InternPool.Alignment;
 const arith = @import("arith.zig");
 const trace = @import("../tracy.zig").trace;
@@ -80,16 +83,66 @@ pub fn ensureLayoutResolved(sema: *Sema, ty: Type, src: LazySrcLoc, reason: Layo
 }
 
 /// Ensures that the layouts deciding how `val` is lowered are known, and adds incremental dependencies
-/// on them. For a comptime-known value that the current unit was handed (as the argument of a generic
-/// function, or as a capture) instead of evaluating it: whoever evaluated it has these dependencies,
-/// this unit would not, and would keep code with the old offsets when one of the layouts changes.
-pub fn ensureValueLayoutsResolved(sema: *Sema, val: Value, src: LazySrcLoc) SemaError!void {
+/// on them. See `LayoutUses`.
+pub fn dependOnValueLayouts(sema: *Sema, val: Value, src: LazySrcLoc) SemaError!void {
+    if (!sema.pt.zcu.comp.config.incremental) return;
+    var uses: LayoutUses = .empty;
+    defer uses.deinit(sema.gpa);
+    try uses.addValue(sema.gpa, sema.pt.zcu, val);
+    try dependOnLayouts(sema, &uses, src);
+}
+
+/// Like `dependOnValueLayouts`, for the code of the current function, which must be complete.
+pub fn dependOnAirLayouts(sema: *Sema, air: *const Air, src: LazySrcLoc) SemaError!void {
+    if (!sema.pt.zcu.comp.config.incremental) return;
+    var uses: LayoutUses = .empty;
+    defer uses.deinit(sema.gpa);
+    try uses.addAir(sema.gpa, sema.pt.zcu, air);
+    try dependOnLayouts(sema, &uses, src);
+}
+
+fn dependOnLayouts(sema: *Sema, uses: *const LayoutUses, src: LazySrcLoc) SemaError!void {
     const zcu = sema.pt.zcu;
-    if (!zcu.comp.config.incremental) return;
-    var layouts: std.array_hash_map.Auto(InternPool.Index, void) = .empty;
-    defer layouts.deinit(sema.gpa);
-    try val.collectLayouts(zcu, sema.gpa, &layouts);
-    for (layouts.keys()) |ty| try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
+    var any_in_progress = false;
+    for (uses.types.keys()) |ty| {
+        const unit: InternPool.AnalUnit = .wrap(.{ .type_layout = ty });
+        if (zcu.analysis_in_progress.contains(unit)) {
+            // The layout is being resolved further up and needs us for that. Whoever made the value got
+            // by without it, so this is no dependency loop, and the next change to it still concerns us.
+            try sema.declareDependency(.{ .type_layout = ty });
+            any_in_progress = true;
+        } else {
+            try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
+        }
+    }
+    if (any_in_progress) return;
+    // Only a unit that nothing refers to any more can hold such a value.
+    if (uses.outdatedValue(zcu)) |val| return sema.failTransitive(.{ .outdated_value = val });
+}
+
+/// Asserts that the layout of `ty` is resolved, and adds an incremental dependency on it. For a type
+/// that came with a value from another unit: resolving its layout was up to that unit, but what this
+/// one makes of it depends on the layout too.
+pub fn useLayout(sema: *Sema, ty: Type) Allocator.Error!void {
+    if (sema.pt.zcu.comp.config.incremental) try useLayoutInner(sema, ty);
+    ty.assertHasLayout(sema.pt.zcu);
+}
+fn useLayoutInner(sema: *Sema, ty: Type) Allocator.Error!void {
+    const ip = &sema.pt.zcu.intern_pool;
+    if (@backingInt(ty.toIntern()) < InternPool.static_len) return;
+    switch (ip.indexToKey(ty.toIntern())) {
+        .struct_type, .union_type, .enum_type => try sema.declareDependency(.{ .type_layout = ty.toIntern() }),
+        .array_type => |array| try useLayoutInner(sema, .fromInterned(array.child)),
+        .vector_type => |vector| try useLayoutInner(sema, .fromInterned(vector.child)),
+        .opt_type => |child| try useLayoutInner(sema, .fromInterned(child)),
+        .error_union_type => |error_union| try useLayoutInner(sema, .fromInterned(error_union.payload_type)),
+        .tuple_type => |tuple| for (tuple.types.get(ip)) |field_ty| try useLayoutInner(sema, .fromInterned(field_ty)),
+        .func_type => |func_type| {
+            for (func_type.param_types.get(ip)) |param_ty| try useLayoutInner(sema, .fromInterned(param_ty));
+            try useLayoutInner(sema, .fromInterned(func_type.return_type));
+        },
+        else => {},
+    }
 }
 
 fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *const Zcu.DependencyReason) SemaError!void {

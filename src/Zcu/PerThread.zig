@@ -22,6 +22,7 @@ const build_options = @import("build_options");
 const builtin = @import("builtin");
 const dev = @import("../dev.zig");
 const InternPool = @import("../InternPool.zig");
+const LayoutCheck = @import("../LayoutCheck.zig");
 const AnalUnit = InternPool.AnalUnit;
 const Module = @import("../Module.zig");
 const Sema = @import("../Sema.zig");
@@ -137,8 +138,6 @@ pub fn update(
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const io = comp.io;
-
-    zcu.changed_layouts.clearRetainingCapacity();
 
     {
         const tracy_trace = traceNamed(@src(), "astgen");
@@ -1143,6 +1142,8 @@ fn analyzeMemoizedState(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     return sema.analyzeMemoizedState(stage);
 }
@@ -1259,6 +1260,8 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     // The comptime unit declares on the source of the corresponding `comptime` declaration.
     try sema.declareDependency(.{ .src_hash = comptime_unit.zir_index });
@@ -1319,10 +1322,7 @@ pub fn ensureTypeLayoutUpToDate(
     assert(!zcu.analysis_in_progress.contains(anal_unit));
 
     const was_outdated: bool = outdated: {
-        if (zcu.clearOutdatedState(anal_unit)) {
-            try zcu.changed_layouts.put(gpa, ty.toIntern(), {});
-            break :outdated true;
-        }
+        if (zcu.clearOutdatedState(anal_unit)) break :outdated true;
         if (ip.setWantTypeLayout(comp.io, ty.toIntern())) {
             // We'll analyze the layout for the first time, but if this is a struct type then its
             // default field values also need to be analyzed.
@@ -1384,6 +1384,8 @@ pub fn ensureTypeLayoutUpToDate(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     log.debug("ensureTypeLayoutUpToDate {f} (out of date, resolving)", .{zcu.fmtAnalUnit(anal_unit)});
 
@@ -1496,6 +1498,8 @@ pub fn ensureStructDefaultsUpToDate(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     log.debug("ensureStructDefaultsUpToDate {f} (out of date, resolving)", .{zcu.fmtAnalUnit(anal_unit)});
 
@@ -1662,6 +1666,8 @@ fn analyzeNavVal(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     // Every `Nav` declares a dependency on the source of the corresponding declaration.
     try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.zir_index });
@@ -1767,6 +1773,7 @@ fn analyzeNavVal(
                 const lib_name_src = block.src(.{ .node_offset_lib_name = .zero });
                 try sema.handleExternLibName(&block, lib_name_src, l);
             }
+            try sema.useLayout(nav_ty); // resolved together with the type of this declaration
             break :val .fromInterned(try pt.getExtern(.{
                 .name = old_nav.name,
                 .ty = nav_ty.toIntern(),
@@ -1795,6 +1802,9 @@ fn analyzeNavVal(
     // This resolves the type of the resolved value, not that value itself. If `nav_val` is a struct type,
     // this resolves the type `type` (which needs no resolution), not the struct itself.
     try sema.ensureLayoutResolved(nav_ty, block.nodeOffset(.zero), if (zir_decl.kind == .@"var") .variable else .constant);
+
+    // The linker writes the bytes of the value.
+    try sema.dependOnValueLayouts(nav_val, block.nodeOffset(.zero));
 
     const queue_linker_work, const is_owned_fn = switch (ip.indexToKey(nav_val.toIntern())) {
         .func => |f| .{ true, f.owner_nav == nav_id }, // note that this lets function aliases reach codegen
@@ -1885,9 +1895,7 @@ fn analyzeNavVal(
     }
 
     return if (old_nav.resolved) |old_resolved| .{
-        .val_changed = old_resolved.value != nav_val.toIntern() or
-            // The same value, but its users also hold its bytes, or addresses in it.
-            try nav_val.usesChangedLayout(zcu, zcu.gpa),
+        .val_changed = old_resolved.value != nav_val.toIntern(),
     } else .{
         .val_changed = true,
     };
@@ -2033,6 +2041,8 @@ fn analyzeNavType(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     // Every `Nav` declares a dependency on the source of the corresponding declaration.
     try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.zir_index });
@@ -3261,6 +3271,8 @@ fn analyzeFuncBodyInner(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+    const outer_sema = LayoutCheck.enter(&sema);
+    defer LayoutCheck.leave(outer_sema);
 
     // Every runtime function has a dependency on the source of the Decl it originates from.
     try sema.declareDependency(.{ .src_hash = decl_analysis.zir_index });
@@ -3342,8 +3354,6 @@ fn analyzeFuncBodyInner(
             func.comptime_args.get(ip),
         ) |inst, comptime_arg| {
             if (comptime_arg == .none) continue;
-            // The caller evaluated this value, so nothing in this body says what it depends on.
-            try sema.ensureValueLayoutsResolved(.fromInterned(comptime_arg), inner_block.nodeOffset(.zero));
             sema.inst_map.putAssumeCapacityNoClobber(inst, Air.internedToRef(comptime_arg));
         }
     }
@@ -3465,16 +3475,17 @@ fn analyzeFuncBodyInner(
         func.setResolvedErrorSet(ip, io, ies.resolved);
     }
 
-    try sema.flushExports();
-
-    defer {
-        sema.air_instructions = .empty;
-        sema.air_extra = .empty;
-    }
-    return .{
+    const air: Air = .{
         .instructions = sema.air_instructions.slice(),
         .extra = sema.air_extra,
     };
+    try sema.dependOnAirLayouts(&air, inner_block.nodeOffset(.zero));
+
+    try sema.flushExports();
+
+    sema.air_instructions = .empty;
+    sema.air_extra = .empty;
+    return air;
 }
 
 pub fn createNamespace(pt: Zcu.PerThread, initialization: Zcu.Namespace) !Zcu.Namespace.Index {
@@ -4377,6 +4388,8 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
     const comp = zcu.comp;
     const io = comp.io;
 
+    const outer_sema = LayoutCheck.enter(null);
+    defer LayoutCheck.leave(outer_sema);
     crash_report.CodegenFunc.start(zcu, func_index);
     defer crash_report.CodegenFunc.stop(func_index);
 
