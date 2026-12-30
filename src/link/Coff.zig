@@ -1118,6 +1118,13 @@ pub const Symbol = struct {
             }
         }
 
+        /// The last symbol in the list of aliases holds the size, see `updateExportInner`.
+        pub fn setSize(si: Symbol.Index, coff: *Coff, new_size: u32) void {
+            var sym = si.get(coff);
+            while (sym.flags.extra_tag == .next_alias_si) sym = sym.extra.next_alias_si.get(coff);
+            sym.setExtra(.{ .size = new_size });
+        }
+
         pub fn applyLocationRelocs(si: Symbol.Index, coff: *Coff) !void {
             const sym = si.get(coff);
             switch (sym.loc_relocs) {
@@ -1203,10 +1210,6 @@ pub const Reloc = extern struct {
     pub const Index = enum(u32) {
         none = std.math.maxInt(u32),
         _,
-
-        pub fn wrap(i: ?u32) Reloc.Index {
-            return @fromBackingInt(@intCast((i orelse return .none) + 1));
-        }
 
         pub fn get(ri: Reloc.Index, coff: *Coff) *Reloc {
             return &coff.relocs.items[@backingInt(ri)];
@@ -1538,7 +1541,7 @@ pub const Reloc = extern struct {
             .free = true,
         };
 
-        const ri: Reloc.Index = .wrap(@intCast(reloc - coff.relocs.items.ptr));
+        const ri: Reloc.Index = @fromBackingInt(@intCast(reloc - coff.relocs.items.ptr));
         if (coff.last_free_reloc == .none) {
             assert(coff.first_free_reloc == .none);
             coff.first_free_reloc = ri;
@@ -6487,7 +6490,7 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
         null;
     defer if (debug_wip_nav) |*wip_nav| wip_nav.deinit();
 
-    {
+    const size: u32 = size: {
         var nw: MappedFile.Node.Writer = undefined;
         ni.writer(&coff.mf, gpa, &nw);
         defer nw.deinit();
@@ -6501,13 +6504,15 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
             error.WriteFailed => return nw.err.?,
             else => |e| return e,
         };
-        si.get(coff).extra.size = @intCast(nw.interface.end);
+        const size: u32 = @intCast(nw.interface.end);
+        si.setSize(coff, size);
         try si.applyLocationRelocs(coff);
-    }
+        break :size size;
+    };
 
     if (nav.resolved.?.@"linksection".unwrap()) |_| {
-        try ni.resizeLeaf(&coff.mf, gpa, si.get(coff).extra.size);
-    } else try coff.trimNode(ni, si.get(coff).extra.size);
+        try ni.resizeLeaf(&coff.mf, gpa, size);
+    } else try coff.trimNode(ni, size);
 
     if (debug_wip_nav) |*wip_nav| coff.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
@@ -6640,9 +6645,10 @@ fn updateFuncInner(
             error.WriteFailed => return nw.err.?,
             else => |e| return e,
         };
-        si.get(coff).extra.size = @intCast(nw.interface.end);
+        const code_size: u32 = @intCast(nw.interface.end);
+        si.setSize(coff, code_size);
         try si.applyLocationRelocs(coff);
-        break :code_size @intCast(nw.interface.end);
+        break :code_size code_size;
     };
     try coff.trimNode(ni, code_size);
 
@@ -7303,7 +7309,7 @@ fn flushUav(
         break :ni sym.ni.unwrap().?;
     };
 
-    {
+    const size: u32 = size: {
         var nw: MappedFile.Node.Writer = undefined;
         ni.writer(&coff.mf, gpa, &nw);
         defer nw.deinit();
@@ -7317,10 +7323,12 @@ fn flushUav(
             error.WriteFailed => return nw.err.?,
             else => |e| return e,
         };
-        si.get(coff).extra.size = @intCast(nw.interface.end);
+        const size: u32 = @intCast(nw.interface.end);
+        si.setSize(coff, size);
         try si.applyLocationRelocs(coff);
-    }
-    try coff.trimNode(ni, si.get(coff).extra.size);
+        break :size size;
+    };
+    try coff.trimNode(ni, size);
 }
 
 fn aliasGlobal(coff: *Coff, gmi: Node.GlobalMapIndex, alias_si: Symbol.Index) !void {
@@ -7915,7 +7923,7 @@ fn flushLazy(coff: *Coff, pt: Zcu.PerThread, lmr: Node.LazyMapRef) !void {
     };
 
     var required_alignment: InternPool.Alignment = .none;
-    {
+    const size: u32 = size: {
         var nw: MappedFile.Node.Writer = undefined;
         ni.writer(&coff.mf, gpa, &nw);
         defer nw.deinit();
@@ -7931,10 +7939,12 @@ fn flushLazy(coff: *Coff, pt: Zcu.PerThread, lmr: Node.LazyMapRef) !void {
             error.WriteFailed => return nw.err.?,
             else => |e| return e,
         };
-        si.get(coff).extra.size = @intCast(nw.interface.end);
+        const size: u32 = @intCast(nw.interface.end);
+        si.setSize(coff, size);
         try si.applyLocationRelocs(coff);
-    }
-    try coff.trimNode(ni, si.get(coff).extra.size);
+        break :size size;
+    };
+    try coff.trimNode(ni, size);
 }
 
 fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
@@ -8254,11 +8264,7 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
                 );
             }
 
-            var sym = smi.symbol(coff).get(coff);
-            while (sym.flags.extra_tag == .next_alias_si)
-                sym = sym.extra.next_alias_si.get(coff);
-
-            sym.extra.size = @intCast(size);
+            smi.symbol(coff).setSize(coff, @intCast(size));
         },
         .import_thunk,
         .nav,
@@ -8456,10 +8462,8 @@ pub fn updateExports(
     // TODO: delete old exports from first/second linker member table
     // TODO: delete old exports from symbol table inside section
     const diags = &coff.base.comp.link_diags;
-    var alias_syms: std.array_hash_map.Auto(Symbol.Index, Symbol.Index) = .empty;
-    defer alias_syms.deinit(coff.base.comp.gpa);
     for (export_indices) |export_index| {
-        coff.updateExportInner(pt, export_index, &alias_syms) catch |err| switch (err) {
+        coff.updateExportInner(pt, export_index) catch |err| switch (err) {
             error.MappedFileIo => return diags.fail(
                 "failed to write output file: {t}",
                 .{coff.mf.io_err.?},
@@ -8469,11 +8473,29 @@ pub fn updateExports(
     }
     coff.exports_complete = true;
 }
+/// Takes an export of an earlier update out of the alias list it is in. It can come back in another
+/// order, or be the export of something else.
+fn unlinkAlias(coff: *Coff, export_si: Symbol.Index) void {
+    const export_sym = export_si.get(coff);
+    const old_ni = export_sym.ni.unwrap() orelse return;
+    var alias_si = switch (coff.getNode(old_ni)) {
+        inline .nav, .uav => |mi| mi.symbol(coff),
+        else => return,
+    };
+    while (true) {
+        const alias_sym = alias_si.get(coff);
+        if (alias_sym.flags.extra_tag != .next_alias_si) return;
+        alias_si = alias_sym.extra.next_alias_si;
+        if (alias_si != export_si) continue;
+        alias_sym.extra = export_sym.extra;
+        alias_sym.flags.extra_tag = export_sym.flags.extra_tag;
+        return;
+    }
+}
 fn updateExportInner(
     coff: *Coff,
     pt: Zcu.PerThread,
     export_index: Zcu.Export.Index,
-    alias_syms: *std.array_hash_map.Auto(Symbol.Index, Symbol.Index),
 ) !void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -8511,6 +8533,7 @@ fn updateExportInner(
     // TODO: add an errMsg if this conflicts with an existing symbol
     const export_si = try coff.globalSymbol(.{ .name = name });
     const export_sym = export_si.get(coff);
+    coff.unlinkAlias(export_si);
     export_sym.ni = .wrap(exported_ni);
     export_sym.rva = exported_sym.rva;
     export_sym.section_number = exported_sym.section_number;
@@ -8523,23 +8546,12 @@ fn updateExportInner(
     }
     defer export_si.applyTargetRelocs(coff, .none) catch unreachable;
 
-    const prev_alias_si: Symbol.Index = si: {
-        const gop = try alias_syms.getOrPut(gpa, exported_si);
-        const prev_alias_si = if (gop.found_existing) gop.value_ptr.* else exported_si;
-        gop.value_ptr.* = export_si;
-        break :si prev_alias_si;
-    };
-
     // The last symbol in the alias list holds the size
-    const prev_alias_sym = prev_alias_si.get(coff);
-    switch (prev_alias_sym.flags.extra_tag) {
-        .size => export_sym.setExtra(.{ .size = prev_alias_sym.extra.size }),
-        // This export should have been deleted
-        .next_alias_si => assert(prev_alias_sym.extra.next_alias_si == export_si),
-        else => unreachable,
-    }
-
-    prev_alias_sym.setExtra(.{ .next_alias_si = export_si });
+    var last_alias_sym = exported_sym;
+    while (last_alias_sym.flags.extra_tag == .next_alias_si)
+        last_alias_sym = last_alias_sym.extra.next_alias_si.get(coff);
+    export_sym.setExtra(.{ .size = last_alias_sym.extra.size });
+    last_alias_sym.setExtra(.{ .next_alias_si = export_si });
 
     if (!coff.isImage()) return;
 

@@ -9080,8 +9080,9 @@ fn updateExportInner(
     };
 
     const name = @"export".opts.name.toSlice(ip);
+    const exported_node = exported_lsi.index().ptr(elf).node;
     _ = elf.addGlobalSymbolAssumeCapacity(.{
-        .node = exported_lsi.index().ptr(elf).node,
+        .node = exported_node,
         .name = try .string(elf, name),
         .value = cur_value,
         .size = cur_size,
@@ -9104,15 +9105,25 @@ fn updateExportInner(
             // get these errors on every non-initial incremental update. Hack around that by
             // only emitting this error if the symbol we're conflicting with comes from an input
             // section (as opposed to the ZCU).
-            const conflicting_global = elf.globalByName(try elf.string(.strtab, name)).?;
-            if (conflicting_global.symtab_index.ptr(elf).node.unwrap()) |conflicting_node| {
-                if (elf.getNode(conflicting_node) == .input_section) {
-                    return elf.base.comp.link_diags.fail(
-                        "multiple definitions of '{s}'",
-                        .{name},
-                    );
-                }
-            }
+            const global_name = try elf.string(.strtab, name);
+            const conflicting_global = elf.globalByName(global_name).?;
+            const conflicting_node = conflicting_global.symtab_index.ptr(elf).node;
+            if (conflicting_node == exported_node) return;
+            if (conflicting_node.unwrap()) |conflicting_ni| switch (elf.getNode(conflicting_ni)) {
+                .input_section => return elf.base.comp.link_diags.fail(
+                    "multiple definitions of '{s}'",
+                    .{name},
+                ),
+                // In an earlier update this was the name of something else in the ZCU.
+                .nav, .uav => elf.setGlobalSymbolValue(global_name, conflicting_global, .{
+                    .node = exported_node,
+                    .value = cur_value,
+                    .size = cur_size,
+                    .type = @"type",
+                    .shndx = shndx,
+                }),
+                else => {},
+            };
         },
     };
 }

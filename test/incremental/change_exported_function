@@ -1,0 +1,57 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const calls = @import("calls.zig");
+extern fn weigh(count: u32) u32;
+extern fn weighAgain(count: u32) u32;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ weigh(3), weighAgain(3), calls.table[1](3) });
+}
+#file=calls.zig
+pub export fn weigh(count: u32) u32 {
+    return count + 1;
+}
+comptime {
+    @export(&weigh, .{ .name = "weighAgain" });
+}
+pub var table: [3]*const fn (u32) callconv(.c) u32 = @splat(&weigh);
+#expect_stdout="4 4 4\n"
+
+#update=the function grows
+#file=calls.zig
+const std = @import("std");
+pub export fn weigh(count: u32) u32 {
+    var sum: u32 = 0;
+    for (0..count) |index| sum += std.math.pow(u32, @intCast(index), 2) + weights[index % weights.len];
+    if (sum == 1) std.debug.print("too light: {d} of {d}\n", .{ sum, count });
+    return sum;
+}
+var weights: [5]u32 = .{ 10, 20, 30, 40, 50 };
+comptime {
+    @export(&weigh, .{ .name = "weighAgain" });
+}
+pub var table: [3]*const fn (u32) callconv(.c) u32 = @splat(&weigh);
+#expect_stdout="65 65 65\n"
+
+#update=one name goes to another function
+#file=calls.zig
+pub export fn weigh(count: u32) u32 {
+    return count + 2;
+}
+export fn weighAgain(count: u32) u32 {
+    return count * weigh(count);
+}
+pub var table: [3]*const fn (u32) callconv(.c) u32 = @splat(&weigh);
+#expect_stdout="5 15 5\n"
+
+#update=and comes back
+#file=calls.zig
+pub export fn weigh(count: u32) u32 {
+    return count * 7;
+}
+comptime {
+    @export(&weigh, .{ .name = "weighAgain" });
+}
+pub var table: [3]*const fn (u32) callconv(.c) u32 = @splat(&weigh);
+#expect_stdout="21 21 21\n"
