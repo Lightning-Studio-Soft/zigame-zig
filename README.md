@@ -1,8 +1,9 @@
 # zigame-zig
 
 > **This is not Zig.** zigame-zig is an unofficial, AI-written patch set on top of the Zig
-> compiler, used by the [zigame](https://github.com/Lightning-Studio-Soft/zigame) game engine to
-> build for Windows with Zig's own x86_64 backend and COFF linker. It is not affiliated with or
+> compiler, used by the [zigame](https://github.com/Lightning-Studio-Soft/zigame) game engine for its
+> development builds: for Windows with Zig's own x86_64 backend and COFF linker, and incrementally.
+> What zigame releases is built with Zig itself. It is not affiliated with or
 > endorsed by the Zig project.
 >
 > - **It is never submitted upstream.** Zig's code of conduct forbids AI-generated contributions,
@@ -20,8 +21,8 @@
   be forced (its commit says so); `git log upstream-0.17.0-dev.1963+e00c6c439..zigame` lists them.
   When zigame moves to a newer Zig, the series is rebased onto that commit, and a fix that upstream
   has made its own is dropped.
-- [`zigame/build-windows.sh`](zigame/build-windows.sh) builds the x86_64-windows compiler from
-  this tree, on Linux, with the LLVM dev kit it downloads from ziglang.org and checks.
+- [`zigame/build.sh`](zigame/build.sh) `linux|windows` builds the compiler for that system from this
+  tree, on x86_64 Linux, with the LLVM dev kit it downloads from ziglang.org and checks.
 - An `.exe` that Zig's own backend builds carries its debug info as DWARF sections, as MinGW's do,
   and no `.pdb`: `std.debug`'s stack traces and `llvm-symbolizer` read it; a debugger that reads
   only PDBs sees no symbols. One change is in `lib/`, so use this tree's `lib` with its compiler.
@@ -30,15 +31,16 @@ Pass `-Dversion-string=0.17.0-dev.1963+e00c6c439` to every `zig build` in this t
 included. Zig takes its version from `git describe`, which finds the `upstream-…` tag and fails,
 and zigame's `tools/zig` accepts only a compiler that reports the version it pins.
 
-Because it reports the same version, this compiler shares cached builds with the Zig release of
-that version. If you use both on one machine, give this one its own caches
-(`ZIG_GLOBAL_CACHE_DIR`, and `ZIG_LOCAL_CACHE_DIR` for a project both build), or one may reuse
-what the other built.
+`zigame/build.sh` adds `.zigame.<number of commits>` to that version. It is part of every cache key,
+so the compiler it builds shares no cached build with the Zig release of that version, nor with an
+older one of ours. One you build by hand with the plain version does: give it caches of its own
+(`ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR`).
 
 To run the tests for the fixes (on Windows the programs also run; elsewhere they only build):
 
 ```
 zig build test-link -Dversion-string=0.17.0-dev.1963+e00c6c439 -Dtest-target-filter=x86_64-windows-gnu
+zig build test-incremental -Dversion-string=0.17.0-dev.1963+e00c6c439 -Dtest-filter=change_layout
 ```
 
 ---
