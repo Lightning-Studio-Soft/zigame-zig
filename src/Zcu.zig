@@ -348,6 +348,17 @@ codegen_task_pool: CodegenTaskPool,
 
 generation: u32 = 0,
 
+/// The `generation` of the update the linker is working on. Set before its work begins and left alone
+/// until the next update, while `generation` moves on as soon as semantic analysis is done.
+link_generation: u32 = 0,
+
+/// The struct, union and enum types whose layout was resolved again in this update, so whose size or
+/// field offsets may differ from the update before. Cleared when an update starts.
+///
+/// An interned value does not change with the layouts inside it, so an unchanged value alone does not
+/// show that its users are up to date. See `Value.usesChangedLayout`.
+changed_layouts: std.array_hash_map.Auto(InternPool.Index, void) = .empty,
+
 pub const DependencyReason = struct {
     src: LazySrcLoc,
     /// Only populated if this is for a `.type_layout` unit.
@@ -2908,6 +2919,7 @@ pub fn deinit(zcu: *Zcu) void {
 
         zcu.potentially_outdated.deinit(gpa);
         zcu.outdated.deinit(gpa);
+        zcu.changed_layouts.deinit(gpa);
         zcu.outdated_ready.funcs.deinit(gpa);
         zcu.outdated_ready.other.deinit(gpa);
         zcu.retryable_failures.deinit(gpa);

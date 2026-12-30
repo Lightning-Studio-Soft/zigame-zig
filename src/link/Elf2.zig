@@ -161,6 +161,8 @@ uavs: std.array_hash_map.Auto(InternPool.Index, struct {
     lsi: Symbol.LocalIndex,
     /// The start index of the contiguous sequence of symbol relocations in this UAV.
     first_symbol_reloc: SymbolReloc.Index,
+    /// `Zcu.link_generation` of the update in which this UAV was last written.
+    generation: u32,
     // No `first_got_reloc` field because a UAV never contains GOT relocations.
 }),
 lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
@@ -5376,6 +5378,7 @@ fn uavMapIndex(
                 .shndx = shndx,
             }),
             .first_symbol_reloc = .none,
+            .generation = zcu.link_generation,
         };
         elf.nodes.appendAssumeCapacity(.{ .uav = umi });
         elf.const_prog_node.increaseEstimatedTotalItems(1);
@@ -5386,6 +5389,15 @@ fn uavMapIndex(
         try shndx.ensureAligned(elf, resolved_align);
         if (resolved_align.order(node.alignment(&elf.mf)).compare(.gt)) {
             try node.realign(&elf.mf, gpa, resolved_align);
+        }
+        // Whoever refers to this UAV was analyzed again in this update. The value is still the same,
+        // but if the layout of a type in it changed, its bytes are not.
+        if (uav_gop.value_ptr.generation != zcu.link_generation) {
+            uav_gop.value_ptr.generation = zcu.link_generation;
+            if (Value.fromInterned(uav_val).typeOf(zcu).canDependOnLayout(zcu)) {
+                elf.const_prog_node.increaseEstimatedTotalItems(1);
+                elf.pending_uavs.appendAssumeCapacity(umi);
+            }
         }
     }
     return umi;
@@ -7574,6 +7586,14 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
     const ni = nmi.symbol(elf).index().ptr(elf).node.unwrap().?;
     elf.resetNodeRelocs(ni);
 
+    // The NAV's type may need a larger alignment than when its node was created.
+    const alignment: Alignment = .fromIp(zcu.navAlignment(nav_index));
+    if (alignment.order(ni.alignment(&elf.mf)).compare(.gt)) {
+        const shndx = elf.getNode(ni.parent(&elf.mf).unwrap().?).section;
+        try shndx.ensureAligned(elf, alignment);
+        try ni.realign(&elf.mf, gpa, alignment);
+    }
+
     // Ensure the NAV is marked as moved so that once we're done, `flushMoved` will eventually be
     // called to apply the NAV's new relocations.
     try ni.moved(gpa, &elf.mf);
@@ -7986,6 +8006,10 @@ fn genUav(
     const ni = umi.symbol(elf).index().ptr(elf).node.unwrap().?;
     elf.resetNodeRelocs(ni);
 
+    // A new UAV is created as moved, one that is written again is not. Either way `flushMoved` has to
+    // be called to apply its relocations.
+    try ni.moved(gpa, &elf.mf);
+
     var nw: MappedFile.Node.Writer = undefined;
     ni.writer(&elf.mf, gpa, &nw);
     defer nw.deinit();
@@ -8002,8 +8026,7 @@ fn genUav(
     switch (elf.symPtr(umi.symbol(elf).index())) {
         inline else => |sym| elf.targetStore(&sym.size, @intCast(nw.interface.end)),
     }
-    // The UAV should already be considered to have moved, because it is created as moved and
-    // pending calls to `genUav` always happen before pending calls to `flushMoved`.
+    // Pending calls to `genUav` always happen before pending calls to `flushMoved`.
     assert(ni.hasMoved(&elf.mf));
 }
 

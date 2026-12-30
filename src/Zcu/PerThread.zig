@@ -138,6 +138,8 @@ pub fn update(
     const gpa = comp.gpa;
     const io = comp.io;
 
+    zcu.changed_layouts.clearRetainingCapacity();
+
     {
         const tracy_trace = traceNamed(@src(), "astgen");
         defer tracy_trace.end();
@@ -1317,7 +1319,10 @@ pub fn ensureTypeLayoutUpToDate(
     assert(!zcu.analysis_in_progress.contains(anal_unit));
 
     const was_outdated: bool = outdated: {
-        if (zcu.clearOutdatedState(anal_unit)) break :outdated true;
+        if (zcu.clearOutdatedState(anal_unit)) {
+            try zcu.changed_layouts.put(gpa, ty.toIntern(), {});
+            break :outdated true;
+        }
         if (ip.setWantTypeLayout(comp.io, ty.toIntern())) {
             // We'll analyze the layout for the first time, but if this is a struct type then its
             // default field values also need to be analyzed.
@@ -1880,7 +1885,9 @@ fn analyzeNavVal(
     }
 
     return if (old_nav.resolved) |old_resolved| .{
-        .val_changed = old_resolved.value != nav_val.toIntern(),
+        .val_changed = old_resolved.value != nav_val.toIntern() or
+            // The same value, but its users also hold its bytes, or addresses in it.
+            try nav_val.usesChangedLayout(zcu, zcu.gpa),
     } else .{
         .val_changed = true,
     };
@@ -3335,6 +3342,8 @@ fn analyzeFuncBodyInner(
             func.comptime_args.get(ip),
         ) |inst, comptime_arg| {
             if (comptime_arg == .none) continue;
+            // The caller evaluated this value, so nothing in this body says what it depends on.
+            try sema.ensureValueLayoutsResolved(.fromInterned(comptime_arg), inner_block.nodeOffset(.zero));
             sema.inst_map.putAssumeCapacityNoClobber(inst, Air.internedToRef(comptime_arg));
         }
     }

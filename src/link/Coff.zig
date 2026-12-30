@@ -78,6 +78,8 @@ globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, Symbol.Index),
 uavs: std.array_hash_map.Auto(InternPool.Index, Symbol.Index),
+/// For each of `uavs`, `Zcu.link_generation` of the update in which it was last written.
+uav_generations: std.ArrayList(u32),
 lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
     map: std.array_hash_map.Auto(InternPool.Index, Symbol.Index),
     pending_index: u32,
@@ -1679,6 +1681,7 @@ fn create(
         .global_pending_index = 0,
         .navs = .empty,
         .uavs = .empty,
+        .uav_generations = .empty,
         .lazy = .initFill(.{
             .map = .empty,
             .pending_index = 0,
@@ -1762,6 +1765,7 @@ pub fn deinit(coff: *Coff) void {
     coff.globals.deinit(gpa);
     coff.navs.deinit(gpa);
     coff.uavs.deinit(gpa);
+    coff.uav_generations.deinit(gpa);
     for (&coff.lazy.values) |*lazy| lazy.map.deinit(gpa);
     coff.pending_uavs.deinit(gpa);
     coff.relocs.deinit(gpa);
@@ -2916,8 +2920,12 @@ pub fn navSymbol(coff: *Coff, zcu: *Zcu, nav_index: InternPool.Nav.Index) !Symbo
 fn uavMapIndex(coff: *Coff, uav_val: InternPool.Index) !Node.UavMapIndex {
     const gpa = coff.base.comp.gpa;
     try coff.symbols.ensureUnusedCapacity(gpa, 1);
+    try coff.uav_generations.ensureUnusedCapacity(gpa, 1);
     const sym_gop = try coff.uavs.getOrPut(gpa, uav_val);
-    if (!sym_gop.found_existing) sym_gop.value_ptr.* = coff.addSymbolAssumeCapacity();
+    if (!sym_gop.found_existing) {
+        sym_gop.value_ptr.* = coff.addSymbolAssumeCapacity();
+        coff.uav_generations.appendAssumeCapacity(coff.base.comp.zcu.?.link_generation);
+    }
     return @fromBackingInt(@intCast(sym_gop.index));
 }
 pub fn uavSymbol(coff: *Coff, uav_val: InternPool.Index) !Symbol.Index {
@@ -6428,7 +6436,11 @@ fn updateNavInner(coff: *Coff, pt: Zcu.PerThread, nav_index: InternPool.Nav.Inde
                 sym.ni = .wrap(ni);
                 sym.section_number = sec_si.get(coff).section_number;
             },
-            else => si.deleteLocationRelocs(coff),
+            else => {
+                si.deleteLocationRelocs(coff);
+                // The type may need a larger alignment than when this node was created.
+                try coff.realignNode(si.get(coff).ni.unwrap().?, .fromIp(zcu.navAlignment(nav_index)));
+            },
         }
         const sym = si.get(coff);
         assert(sym.loc_relocs == .none);
@@ -6487,6 +6499,13 @@ pub fn lowerUav(
     const si = umi.symbol(coff);
     const need_update: bool = update: {
         const existing_ni = si.get(coff).ni.unwrap() orelse break :update true;
+        // Whoever refers to this UAV was analyzed again in this update. The value is still the same,
+        // but if the layout of a type in it changed, its bytes are not.
+        const generation = &coff.uav_generations.items[@backingInt(umi)];
+        if (generation.* != zcu.link_generation) {
+            generation.* = zcu.link_generation;
+            if (Value.fromInterned(uav_val).typeOf(zcu).canDependOnLayout(zcu)) break :update true;
+        }
         break :update Alignment.compare(.fromIp(uav_align), .gt, existing_ni.alignment(&coff.mf));
     };
     if (need_update) {
@@ -7196,6 +7215,12 @@ fn idleProgNode(
     }, 0);
 }
 
+/// Gives a NAV or UAV that already has a node a larger alignment. A smaller one changes nothing.
+fn realignNode(coff: *Coff, ni: MappedFile.Node.Index, alignment: Alignment) !void {
+    if (alignment.compare(.lte, ni.alignment(&coff.mf))) return;
+    try ni.realign(&coff.mf, coff.base.comp.gpa, alignment);
+}
+
 fn flushUav(
     coff: *Coff,
     pt: Zcu.PerThread,
@@ -7227,14 +7252,9 @@ fn flushUav(
                 sym.section_number = sec_si.get(coff).section_number;
             },
             else => {
-                if (Alignment.compare(
-                    si.get(coff).ni.unwrap().?.alignment(&coff.mf),
-                    .gte,
-                    .fromIp(uav_align),
-                )) {
-                    return;
-                }
+                // Written before: a user needs it aligned further, or its layout changed.
                 si.deleteLocationRelocs(coff);
+                try coff.realignNode(si.get(coff).ni.unwrap().?, .fromIp(uav_align));
             },
         }
         const sym = si.get(coff);

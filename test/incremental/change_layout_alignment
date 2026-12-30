@@ -1,0 +1,36 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const Item = @import("item.zig").Item;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try print(&stdout_writer.interface);
+}
+var before: u8 = 1;
+var item: Item = .{};
+var after: u8 = 1;
+fn print(w: *std.Io.Writer) !void {
+    touch(&before);
+    touch(&after);
+    try w.print("{} {} {d}\n", .{ isAligned(where()), isAligned(&.{ .count = 9 }), readCount(&.{ .count = 9 }) });
+}
+noinline fn touch(byte: *u8) void {
+    byte.* = 1;
+}
+noinline fn where() *Item {
+    return &item;
+}
+noinline fn isAligned(at: *const Item) bool {
+    return @intFromPtr(at) % @alignOf(Item) == 0;
+}
+noinline fn readCount(at: *const Item) u32 {
+    return at.count;
+}
+#file=item.zig
+pub const Item = struct { count: u8 = 7 };
+#expect_stdout="true true 9\n"
+
+#update=the struct needs a larger alignment
+#file=item.zig
+pub const Item = struct { count: u8 align(256) = 7 };
+#expect_stdout="true true 9\n"

@@ -1,0 +1,45 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const Item = @import("item.zig").Item;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try print(&stdout_writer.interface);
+}
+const Outer = struct { item: Item, last: u32 };
+const Node = struct { next: ?*const Node, outer: *const Outer };
+const Defaults = struct { outer: *const Outer = &.{ .item = undefined, .last = 3 } };
+const nodes: Node = .{
+    .next = &.{ .next = null, .outer = &.{ .item = undefined, .last = 5 } },
+    .outer = &.{ .item = undefined, .last = 4 },
+};
+fn print(w: *std.Io.Writer) !void {
+    try w.print("{d} {d} ", .{ readOuter(&.{ .item = undefined, .last = 1 }), readMaybe(&.{ .item = undefined, .last = 2 }) });
+    try w.print("{d} {d}\n", .{ readOuter(defaults().outer), readNodes(&nodes) });
+}
+noinline fn readOuter(outer: *const Outer) u32 {
+    return outer.last;
+}
+noinline fn readMaybe(maybe: *const anyerror!Outer) u32 {
+    const outer = maybe.* catch return 0;
+    return outer.last;
+}
+noinline fn readNodes(node: *const Node) u32 {
+    return node.outer.last * 10 + node.next.?.outer.last;
+}
+noinline fn defaults() Defaults {
+    return .{};
+}
+#file=item.zig
+pub const Item = struct { room: [1]u64, count: u32, other: u32 };
+#expect_stdout="1 2 3 45\n"
+
+#update=the struct inside the constants grows
+#file=item.zig
+pub const Item = struct { room: [50]u64, count: u32, other: u32 };
+#expect_stdout="1 2 3 45\n"
+
+#update=and shrinks again
+#file=item.zig
+pub const Item = struct { room: [1]u64, count: u32, other: u32 };
+#expect_stdout="1 2 3 45\n"

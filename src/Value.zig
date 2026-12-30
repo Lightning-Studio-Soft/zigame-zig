@@ -815,6 +815,87 @@ pub fn pointerNav(val: Value, zcu: *const Zcu) ?InternPool.Nav.Index {
     };
 }
 
+/// Adds to `layouts` every struct, union and enum type whose layout decides the bytes or the address
+/// `val` is lowered to: the containers it holds, those held by the unnamed constants it points to
+/// (however far down), and those whose fields it points into. The same interned value is lowered
+/// differently once such a layout changes, so whoever uses a value without having evaluated it needs
+/// these as incremental dependencies.
+///
+/// Values behind a pointer to a `Nav` are not followed: that `Nav` is a unit of its own.
+pub fn collectLayouts(
+    val: Value,
+    zcu: *const Zcu,
+    gpa: Allocator,
+    layouts: *std.array_hash_map.Auto(InternPool.Index, void),
+) Allocator.Error!void {
+    // Constants can share constants, so each one is followed once.
+    var seen_uavs: std.array_hash_map.Auto(InternPool.Index, void) = .empty;
+    defer seen_uavs.deinit(gpa);
+    try val.collectLayoutsInner(zcu, gpa, layouts, &seen_uavs);
+}
+fn collectLayoutsInner(
+    val: Value,
+    zcu: *const Zcu,
+    gpa: Allocator,
+    layouts: *std.array_hash_map.Auto(InternPool.Index, void),
+    seen_uavs: *std.array_hash_map.Auto(InternPool.Index, void),
+) Allocator.Error!void {
+    const ip = &zcu.intern_pool;
+    const key = ip.indexToKey(val.toIntern());
+    switch (key) {
+        .undef, .opt, .error_union, .aggregate, .un, .bitpack, .enum_tag => {
+            const ty = val.typeOf(zcu);
+            if (!ty.canDependOnLayout(zcu)) return;
+            try ty.collectLayouts(zcu, gpa, layouts);
+        },
+        .ptr, .slice => {},
+        // Types, functions and plain numbers are the same whatever the layouts are.
+        else => return,
+    }
+    switch (key) {
+        .opt => |opt| if (opt.val != .none)
+            try fromInterned(opt.val).collectLayoutsInner(zcu, gpa, layouts, seen_uavs),
+        .error_union => |error_union| switch (error_union.val) {
+            .err_name => {},
+            .payload => |payload| try fromInterned(payload).collectLayoutsInner(zcu, gpa, layouts, seen_uavs),
+        },
+        .aggregate => |aggregate| for (aggregate.storage.values()) |elem| {
+            try fromInterned(elem).collectLayoutsInner(zcu, gpa, layouts, seen_uavs);
+        },
+        .un => |un| try fromInterned(un.val).collectLayoutsInner(zcu, gpa, layouts, seen_uavs),
+        .slice => |slice| try fromInterned(slice.ptr).collectLayoutsInner(zcu, gpa, layouts, seen_uavs),
+        .ptr => |ptr| switch (ptr.base_addr) {
+            .nav, .comptime_alloc, .int => {},
+            .uav => |uav| {
+                const gop = try seen_uavs.getOrPut(gpa, uav.val);
+                if (gop.found_existing) return;
+                try fromInterned(uav.val).collectLayoutsInner(zcu, gpa, layouts, seen_uavs);
+            },
+            .comptime_field => |field_val| try fromInterned(field_val).collectLayoutsInner(zcu, gpa, layouts, seen_uavs),
+            .eu_payload, .opt_payload => |base| {
+                try fromInterned(base).typeOf(zcu).childType(zcu).collectLayouts(zcu, gpa, layouts);
+                try fromInterned(base).collectLayoutsInner(zcu, gpa, layouts, seen_uavs);
+            },
+            .field, .arr_elem => |base_index| {
+                const base: Value = .fromInterned(base_index.base);
+                try base.typeOf(zcu).childType(zcu).collectLayouts(zcu, gpa, layouts);
+                try base.collectLayoutsInner(zcu, gpa, layouts, seen_uavs);
+            },
+        },
+        else => {},
+    }
+}
+
+/// Whether `val` is lowered differently since a layout changed in the current update.
+pub fn usesChangedLayout(val: Value, zcu: *const Zcu, gpa: Allocator) Allocator.Error!bool {
+    if (zcu.changed_layouts.count() == 0) return false;
+    var layouts: std.array_hash_map.Auto(InternPool.Index, void) = .empty;
+    defer layouts.deinit(gpa);
+    try val.collectLayouts(zcu, gpa, &layouts);
+    for (layouts.keys()) |ty| if (zcu.changed_layouts.contains(ty)) return true;
+    return false;
+}
+
 pub const slice_ptr_index = 0;
 pub const slice_len_index = 1;
 

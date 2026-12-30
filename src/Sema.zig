@@ -15878,7 +15878,11 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     const src = block.nodeOffset(src_node);
 
     const capture_ty = switch (captures.get(ip)[extended.small].unwrap()) {
-        .@"comptime" => |index| return Air.internedToRef(index),
+        .@"comptime" => |index| {
+            // The capture was evaluated outside of this declaration.
+            try sema.ensureValueLayoutsResolved(.fromInterned(index), src);
+            return Air.internedToRef(index);
+        },
         .runtime => |index| index,
         .nav_val => |nav| return sema.analyzeNavVal(block, src, nav),
         .nav_ref => |nav| return sema.analyzeNavRef(block, src, nav),
@@ -34853,6 +34857,7 @@ const ComptimeStoreResult = @import("Sema/comptime_ptr_access.zig").ComptimeStor
 
 pub const type_resolution = @import("Sema/type_resolution.zig");
 pub const ensureLayoutResolved = type_resolution.ensureLayoutResolved;
+pub const ensureValueLayoutsResolved = type_resolution.ensureValueLayoutsResolved;
 pub const ensureStructDefaultsResolved = type_resolution.ensureStructDefaultsResolved;
 
 pub fn getStdLangType(sema: *Sema, src: LazySrcLoc, decl: Zcu.StdLangDecl) SemaError!Type {

@@ -78,6 +78,20 @@ pub fn ensureLayoutResolved(sema: *Sema, ty: Type, src: LazySrcLoc, reason: Layo
         .type_layout_reason = reason,
     });
 }
+
+/// Ensures that the layouts deciding how `val` is lowered are known, and adds incremental dependencies
+/// on them. For a comptime-known value that the current unit was handed (as the argument of a generic
+/// function, or as a capture) instead of evaluating it: whoever evaluated it has these dependencies,
+/// this unit would not, and would keep code with the old offsets when one of the layouts changes.
+pub fn ensureValueLayoutsResolved(sema: *Sema, val: Value, src: LazySrcLoc) SemaError!void {
+    const zcu = sema.pt.zcu;
+    if (!zcu.comp.config.incremental) return;
+    var layouts: std.array_hash_map.Auto(InternPool.Index, void) = .empty;
+    defer layouts.deinit(sema.gpa);
+    try val.collectLayouts(zcu, sema.gpa, &layouts);
+    for (layouts.keys()) |ty| try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
+}
+
 fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *const Zcu.DependencyReason) SemaError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;

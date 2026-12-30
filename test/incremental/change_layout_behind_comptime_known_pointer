@@ -1,0 +1,53 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const Item = @import("item.zig").Item;
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try print(&stdout_writer.interface);
+}
+var item: Item = undefined;
+const Entry = struct { T: type, field: *u32 };
+const entry: Entry = .{ .T = u8, .field = &item.count };
+fn Captured(comptime field: *u32) type {
+    return struct {
+        noinline fn read() u32 {
+            return field.*;
+        }
+    };
+}
+fn print(w: *std.Io.Writer) !void {
+    set(&item);
+    try w.print("{d} {d} {d} {d}\n", .{
+        readEntry(),
+        readArg(&item.other),
+        Captured(&item.count).read(),
+        readBoth(&.{ &item.count, &item.other }),
+    });
+}
+noinline fn set(to: *Item) void {
+    to.count = 3;
+    to.other = 4;
+}
+noinline fn readEntry() u32 {
+    return entry.field.*;
+}
+noinline fn readArg(comptime field: *u32) u32 {
+    return field.*;
+}
+noinline fn readBoth(fields: *const [2]*const u32) u32 {
+    return fields[0].* * 10 + fields[1].*;
+}
+#file=item.zig
+pub const Item = struct { room: [1]u64, count: u32, other: u32 };
+#expect_stdout="3 4 3 34\n"
+
+#update=the struct pointed into grows
+#file=item.zig
+pub const Item = struct { room: [50]u64, count: u32, other: u32 };
+#expect_stdout="3 4 3 34\n"
+
+#update=and shrinks again
+#file=item.zig
+pub const Item = struct { room: [1]u64, count: u32, other: u32 };
+#expect_stdout="3 4 3 34\n"
