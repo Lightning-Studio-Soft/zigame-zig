@@ -1741,6 +1741,8 @@ pub fn deinit(coff: *Coff) void {
     const gpa = coff.base.comp.gpa;
     coff.mf.deinit(gpa);
     coff.nodes.deinit(gpa);
+    for (coff.members.items) |*member| member.first_linker_indices.deinit(gpa);
+    coff.members.deinit(gpa);
     coff.pending_members.deinit(gpa);
     coff.lib_string_table.deinit(gpa);
     coff.long_names_table.entries.deinit(gpa);
@@ -1757,6 +1759,7 @@ pub fn deinit(coff: *Coff) void {
     for (coff.pending_default_libs.items) |l| gpa.free(l.path);
     coff.pending_default_libs.deinit(gpa);
     coff.alternate_names.deinit(gpa);
+    for (coff.input_objects.items) |input_object| if (input_object.member_name) |member_name| gpa.free(member_name);
     coff.input_objects.deinit(gpa);
     coff.input_symbols.deinit(gpa);
     coff.input_sections.deinit(gpa);
@@ -1765,6 +1768,7 @@ pub fn deinit(coff: *Coff) void {
     coff.section_table.deinit(gpa);
     coff.pseudo_section_table.deinit(gpa);
     coff.object_section_table.deinit(gpa);
+    coff.section_merges.deinit(gpa);
     for (&coff.packed_lists) |*list| list.entries.deinit(gpa);
     coff.unwind.deinit(gpa);
     if (coff.dwarf) |*dwarf| dwarf.deinit();
@@ -3336,8 +3340,9 @@ fn flushSymbolTableEntry(coff: *Coff, index: u32, pt: Zcu.PerThread) !void {
         break :entry entry;
     };
 
-    coff.targetStore(&entry.value, switch (sym.section_number) {
-        .UNDEFINED => if (entry.storage_class == .WEAK_EXTERNAL) 0 else sym.size(),
+    // A weak external has no value of its own, also when its fallback is defined in this object.
+    coff.targetStore(&entry.value, if (entry.storage_class == .WEAK_EXTERNAL) 0 else switch (sym.section_number) {
+        .UNDEFINED => sym.size(),
         .ABSOLUTE,
         .DEBUG,
         => unreachable,
