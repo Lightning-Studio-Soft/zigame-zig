@@ -8525,13 +8525,14 @@ fn updateExportInner(
 
     const machine = coff.targetLoad(&coff.headerPtr().machine);
     const exported_ni = exported_si.node(coff);
-    const exported_sym = exported_si.get(coff);
 
     const @"export" = export_index.ptr(zcu);
     const name = @"export".opts.name.toSlice(ip);
 
     // TODO: add an errMsg if this conflicts with an existing symbol
     const export_si = try coff.globalSymbol(.{ .name = name });
+    // Only now: `globalSymbol` can move the list of symbols.
+    const exported_sym = exported_si.get(coff);
     const export_sym = export_si.get(coff);
     coff.unlinkAlias(export_si);
     export_sym.ni = .wrap(exported_ni);
