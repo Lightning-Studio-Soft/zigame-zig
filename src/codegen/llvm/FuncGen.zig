@@ -2137,7 +2137,13 @@ fn airIntFromFloat(
     const dest_llvm_ty = try o.lowerType(dest_ty, .as_value);
     const dest_scalar_info = dest_scalar_ty.intInfo(zcu);
 
-    if (intrinsicsAllowed(.compiler_rt, operand_scalar_ty, target)) {
+    // LLVM 22 stops at an assertion, where it has them, when a `half` becomes an integer of more than 64 bits
+    // on Windows with AVX512-FP16. Widening the `half` first does not help: optimized, LLVM leaves that out
+    // again. The runtime's function is what it calls there for the other floats anyway.
+    const only_runtime = dest_scalar_info.bits > 64 and dest_scalar_info.bits <= 128 and
+        (target.os.tag == .windows or target.os.tag == .uefi) and target.cpu.has(.x86, .avx512fp16);
+
+    if (!only_runtime and intrinsicsAllowed(.compiler_rt, operand_scalar_ty, target)) {
         // TODO set fast math flag
         return fg.wip.conv(.fromStdLang(dest_scalar_info.signedness), operand, dest_llvm_ty, "");
     }

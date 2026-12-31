@@ -376,4 +376,31 @@ pub fn addCases(
         var case = ctx.addObjLlvm("llvm_targets", b.resolveTargetQuery(target_query));
         case.addCompile("");
     }
+
+    // A `half` to more than 64 bits, which compiler_rt has too, on a CPU with AVX512-FP16. `widened` is the
+    // same conversion for LLVM once it optimizes.
+    const half_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .cpu_model = .{ .explicit = &std.Target.x86.cpu.sapphirerapids },
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    for ([_]std.lang.Optimize{ .debug, .fast }) |mode| {
+        var half = ctx.addObjLlvm(b.fmt("llvm_half_to_i128_{t}", .{mode}), half_target);
+        half.optimize_mode = mode;
+        half.addCompile(
+            \\export fn signed(from: f16) i128 {
+            \\    return @trunc(from);
+            \\}
+            \\export fn unsigned(from: *const f16, to: *u96) void {
+            \\    to.* = @trunc(from.*);
+            \\}
+            \\export fn vector(from: *const @Vector(4, f16), to: *@Vector(4, i128)) void {
+            \\    to.* = @trunc(from.*);
+            \\}
+            \\export fn widened(from: f16) i128 {
+            \\    return @trunc(@as(f32, from));
+            \\}
+        );
+    }
 }
