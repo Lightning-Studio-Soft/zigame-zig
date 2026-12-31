@@ -26,6 +26,7 @@ const target_util = @import("target.zig");
 const codegen = @import("codegen.zig");
 const crash_report = @import("crash_report.zig");
 
+const LayoutCheck = @import("LayoutCheck.zig");
 pub const LdScript = @import("link/LdScript.zig");
 pub const Queue = @import("link/Queue.zig");
 pub const ConstPool = @import("link/ConstPool.zig");
@@ -1625,6 +1626,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
                     error.OutOfMemory => diags.setAllocFailure(),
                 };
             } else if (comp.bin_file) |lf| {
+                LayoutCheck.enterCode(zcu, .wrap(.{ .nav_val = nav_index }));
+                defer LayoutCheck.leaveCode(zcu);
                 lf.updateNav(pt, nav_index) catch |err| switch (err) {
                     error.Canceled => io.recancel(),
                     error.AlreadyReported => return,
@@ -1652,6 +1655,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
 
             assert(zcu.llvm_object == null); // LLVM codegen doesn't produce MIR
             if (comp.bin_file) |lf| {
+                LayoutCheck.enterCode(zcu, .wrap(.{ .func = func }));
+                defer LayoutCheck.leaveCode(zcu);
                 lf.updateFunc(pt, func, &mir) catch |err| switch (err) {
                     error.Canceled => io.recancel(),
                     error.AlreadyReported => return,

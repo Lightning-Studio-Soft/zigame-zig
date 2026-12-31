@@ -1,0 +1,79 @@
+#update=initial version
+#file=main.zig
+const std = @import("std");
+const item = @import("item.zig");
+const Calls = struct { take: *const fn (item.Item, u32) u32, name: u32 };
+// It cannot be called, and has no address, as long as there can be no `Item`.
+fn take(of: item.Item, more: u32) u32 {
+    return @as(u32, of.count) + more;
+}
+const standard: Calls = .{ .take = &take, .name = 1 };
+// Here the item is inside of the parameter's type, and the address in an array.
+fn takeBoth(of: [2]item.Item) u32 {
+    return @as(u32, of[0].count) + of[1].count;
+}
+const both: [2]*const fn ([2]item.Item) u32 = @splat(&takeBoth);
+pub fn main(init: std.process.Init) !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ copied(), handedOver(standard), second() });
+}
+noinline fn copied() u32 {
+    const calls = standard;
+    return through(&calls);
+}
+noinline fn handedOver(comptime calls: Calls) u32 {
+    var own = calls;
+    _ = &own;
+    return through(&own);
+}
+noinline fn second() u32 {
+    const calls = both;
+    return item.callBoth(&calls);
+}
+noinline fn through(calls: *const Calls) u32 {
+    return item.call(calls);
+}
+#file=item.zig
+pub const Item = struct { count: noreturn };
+pub noinline fn call(calls: anytype) u32 {
+    return calls.name;
+}
+pub noinline fn callBoth(calls: anytype) u32 {
+    return calls.len;
+}
+#expect_stdout="1 1 2\n"
+
+#update=there can be an item
+#file=item.zig
+pub const Item = struct { count: u32 };
+var item: Item = .{ .count = 7 };
+pub noinline fn call(calls: anytype) u32 {
+    return calls.take(item, 1);
+}
+pub noinline fn callBoth(calls: anytype) u32 {
+    return calls[1](.{ item, item });
+}
+#expect_stdout="8 8 14\n"
+
+#update=and none again
+#file=item.zig
+pub const Item = struct { count: noreturn };
+pub noinline fn call(calls: anytype) u32 {
+    return calls.name;
+}
+pub noinline fn callBoth(calls: anytype) u32 {
+    return calls.len;
+}
+#expect_stdout="1 1 2\n"
+
+#update=and back
+#file=item.zig
+pub const Item = struct { count: u32 };
+var item: Item = .{ .count = 7 };
+pub noinline fn call(calls: anytype) u32 {
+    return calls.take(item, 2);
+}
+pub noinline fn callBoth(calls: anytype) u32 {
+    return calls[1](.{ item, item });
+}
+#expect_stdout="9 9 14\n"

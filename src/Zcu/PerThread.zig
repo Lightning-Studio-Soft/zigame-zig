@@ -1805,6 +1805,7 @@ fn analyzeNavVal(
 
     // The linker writes the bytes of the value.
     try sema.dependOnValueLayouts(nav_val, block.nodeOffset(.zero));
+    try LayoutCheck.remember(&sema);
 
     const queue_linker_work, const is_owned_fn = switch (ip.indexToKey(nav_val.toIntern())) {
         .func => |f| .{ true, f.owner_nav == nav_id }, // note that this lets function aliases reach codegen
@@ -3483,6 +3484,7 @@ fn analyzeFuncBodyInner(
         .extra = sema.air_extra,
     };
     try sema.dependOnAirLayouts(&air, inner_block.nodeOffset(.zero));
+    try LayoutCheck.remember(&sema);
 
     try sema.flushExports();
 
@@ -4393,6 +4395,8 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
 
     const outer_sema = LayoutCheck.enter(null);
     defer LayoutCheck.leave(outer_sema);
+    LayoutCheck.enterCode(zcu, .wrap(.{ .func = func_index }));
+    defer LayoutCheck.leaveCode(zcu);
     crash_report.CodegenFunc.start(zcu, func_index);
     defer crash_report.CodegenFunc.stop(func_index);
 

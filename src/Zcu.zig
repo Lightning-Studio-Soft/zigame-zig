@@ -26,6 +26,7 @@ const Cache = std.Build.Cache;
 pub const Value = @import("Value.zig");
 pub const Type = @import("Type.zig");
 const Module = @import("Module.zig");
+const LayoutCheck = @import("LayoutCheck.zig");
 const link = @import("link.zig");
 const Air = @import("Air.zig");
 const Zir = std.zig.Zir;
@@ -351,6 +352,7 @@ generation: u32 = 0,
 /// The `generation` of the update the linker is working on. Set before its work begins and left alone
 /// until the next update, while `generation` moves on as soon as semantic analysis is done.
 link_generation: u32 = 0,
+layout_check: LayoutCheck.Remembered = .{},
 
 pub const DependencyReason = struct {
     src: LazySrcLoc,
@@ -2859,6 +2861,7 @@ pub fn deinit(zcu: *Zcu) void {
     {
         if (zcu.llvm_object) |llvm_object| llvm_object.deinit();
 
+        zcu.layout_check.deinit(gpa);
         zcu.builtin_modules.deinit(gpa);
         zcu.module_roots.deinit(gpa);
         for (zcu.import_table.keys()) |file_index| {

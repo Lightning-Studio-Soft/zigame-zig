@@ -55,6 +55,11 @@ pub fn addType(uses: *LayoutUses, gpa: Allocator, zcu: *const Zcu, ty: Type) All
         .tuple_type => |tuple| if (try uses.firstTime(gpa, ty.toIntern())) {
             for (tuple.types.get(ip)) |field_ty| try uses.addType(gpa, zcu, .fromInterned(field_ty));
         },
+        // They decide whether a function exists at run time, and with that the bytes of its address.
+        .func_type => |func| if (try uses.firstTime(gpa, ty.toIntern())) {
+            for (func.param_types.get(ip)) |param_ty| try uses.addType(gpa, zcu, .fromInterned(param_ty));
+            try uses.addType(gpa, zcu, .fromInterned(func.return_type));
+        },
         .spirv_type => if (ty.isSpirvRuntimeArray(zcu)) try uses.addType(gpa, zcu, ty.childType(zcu)),
         // A pointer is lowered to the same bytes whatever it points to, and so are the rest.
         .int_type,
@@ -64,7 +69,6 @@ pub fn addType(uses: *LayoutUses, gpa: Allocator, zcu: *const Zcu, ty: Type) All
         .opaque_type,
         .error_set_type,
         .inferred_error_set_type,
-        .func_type,
         => {},
         // Values, not types.
         .undef,
