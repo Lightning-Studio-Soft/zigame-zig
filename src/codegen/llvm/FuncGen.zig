@@ -2084,7 +2084,13 @@ fn airFloatFromInt(fg: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
     const dest_scalar_ty = dest_ty.scalarType(zcu);
     const target = zcu.getTarget();
 
-    if (intrinsicsAllowed(.compiler_rt, dest_scalar_ty, target))
+    // LLVM 22 crashes when a vector of integers of more than 64 bits becomes one of `half`s on a CPU with
+    // AVX512-FP16. The runtime's function makes each of them, as LLVM has it for a single number.
+    const only_runtime = operand_ty.isVector(zcu) and
+        operand_scalar_info.bits > 64 and operand_scalar_info.bits <= 128 and
+        dest_scalar_ty.floatBits(target) == 16 and target.cpu.has(.x86, .avx512fp16);
+
+    if (!only_runtime and intrinsicsAllowed(.compiler_rt, dest_scalar_ty, target))
         return fg.wip.conv(.fromStdLang(operand_scalar_info.signedness), operand, try o.lowerType(dest_ty, .as_value), "");
 
     const rt_int_ty = compilerRtPromoteInt(operand_scalar_info) orelse {

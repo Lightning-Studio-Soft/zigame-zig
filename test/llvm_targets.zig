@@ -403,4 +403,26 @@ pub fn addCases(
             \\}
         );
     }
+
+    // The other way: vectors of integers of more than 64 bits to `half`s, on every system.
+    for ([_]std.Target.Os.Tag{ .linux, .windows }) |os_tag| for ([_]std.lang.Optimize{ .debug, .fast }) |mode| {
+        var half = ctx.addObjLlvm(b.fmt("llvm_i128_to_half_{t}_{t}", .{ os_tag, mode }), b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.sapphirerapids },
+            .os_tag = os_tag,
+            .abi = .gnu,
+        }));
+        half.optimize_mode = mode;
+        half.addCompile(
+            \\export fn signed(from: *const @Vector(4, i128), to: *@Vector(4, f16)) void {
+            \\    to.* = @floatFromInt(from.*);
+            \\}
+            \\export fn unsigned(from: *const @Vector(8, u100), to: *@Vector(8, f16)) void {
+            \\    to.* = @floatFromInt(from.*);
+            \\}
+            \\export fn single(from: i128) f16 {
+            \\    return @floatFromInt(from);
+            \\}
+        );
+    };
 }
