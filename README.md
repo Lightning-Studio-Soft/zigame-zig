@@ -31,7 +31,7 @@ Pass `-Dversion-string=0.17.0-dev.1963+e00c6c439` to every `zig build` in this t
 included. Zig takes its version from `git describe`, which finds the `upstream-…` tag and fails,
 and zigame's `tools/zig` accepts only a compiler that reports the version it pins.
 
-`zigame/build.sh` adds `.zigame.<number of commits>` to that version. It is part of every cache key,
+`zigame/build.sh` adds `.zigame.<number of commits>.<commit>` to that version. It is part of every cache key,
 so the compiler it builds shares no cached build with the Zig release of that version, nor with an
 older one of ours. One you build by hand with the plain version does: give it caches of its own
 (`ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR`).

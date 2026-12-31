@@ -13,14 +13,15 @@
 # - Flags: those of Zig's release builds in these CI scripts (ReleaseFast, stripped, static LLVM, Zig's
 #   libc++, baseline CPU). `-Dno-lib` keeps lib/ out of the build; the script copies this tree's lib/
 #   next to the compiler, where it looks for it.
-# - Version: the upstream version and `.zigame.<number of our commits>`. It is part of every cache key,
-#   so this compiler never takes what stock Zig cached, nor what an older one of ours did. zigame's
-#   tools/zig knows the pinned version by its first part. A tree with changes that are not committed
-#   adds `.dirty`.
+# - Version: the upstream version and `.zigame.<number of our commits>.<commit>`. It is part of every cache key,
+#   so this compiler never takes what stock Zig cached, nor what another one of ours did: the commit tells
+#   apart two with as many commits. zigame's tools/zig knows the pinned version by its first part. A tree
+#   with changes that are not committed adds `.dirty` and a checksum of the changes.
 #
 # The archive holds that folder under the name zigame-zig, with no times, owners, permissions or order of this
-# machine (`xz` writes other bytes with one thread than with several, so the script says how many):
-# zigame's tools/zigame_zig.txt lists its SHA-256, which the last line prints.
+# machine. (`xz` writes other bytes with one thread than with several, so the script says how many; another
+# version of it may still pack differently.) zigame's tools/zigame_zig.txt lists its SHA-256, which the last
+# line prints.
 #
 # It takes about half an hour of processor time, 6 GB of memory, and runs at low priority (nice).
 set -euo pipefail
@@ -44,8 +45,15 @@ cache=${ZIGAME_ZIG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/zigame-zig}
 # A copy of the tree without git passes the version in.
 version=${ZIGAME_ZIG_VERSION:-}
 if [ -z "$version" ]; then
-    version=$upstream.zigame.$(git -C "$root" rev-list --count "upstream-$upstream..HEAD")
-    [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ] || version+=.dirty
+    version=$upstream.zigame.$(git -C "$root" rev-list --count "upstream-$upstream..HEAD").$(git -C "$root" rev-parse --short=9 HEAD)
+    changed=$(git -C "$root" status --porcelain -- src lib build.zig build.zig.zon; git -C "$root" diff HEAD)
+    [ -z "$changed" ] || version+=.dirty.$(sha256sum <<< "$changed" | cut -c1-8)
+fi
+
+# Everything in the folder goes before the new compiler comes: so only one that this script made, or none.
+if [ -n "$(ls -A "$out" 2>/dev/null)" ] && { [ ! -f "$out/$exe" ] || [ ! -d "$out/lib" ] || [ -e "$out/.git" ]; }; then
+    echo "error: $out holds something else; name an empty folder" >&2
+    exit 1
 fi
 
 host_version=$("$zig" version)
@@ -60,7 +68,10 @@ if [ ! -d "$cache/$kit" ]; then
         curl -fL --retry 3 -o "$cache/$kit.$archive.part" "https://ziglang.org/deps/$kit.$archive"
         mv "$cache/$kit.$archive.part" "$cache/$kit.$archive"
     fi
-    echo "$kit_sha256  $cache/$kit.$archive" | sha256sum -c -
+    if ! echo "$kit_sha256  $cache/$kit.$archive" | sha256sum -c -; then
+        echo "error: this is not the dev kit the script expects; delete the file to download it again" >&2
+        exit 1
+    fi
     rm -rf "$cache/$kit.tmp"
     mkdir "$cache/$kit.tmp"
     if [ "$archive" = zip ]; then
@@ -90,6 +101,6 @@ cp "$root/LICENSE" "$out/LICENSE"
 echo "built $out/$exe ($version)"
 
 packed=$(dirname "$out")/zigame-zig-x86_64-$1-$version.tar.xz
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --transform "s,^\./,zigame-zig/," \
-    -C "$out" -cf - $(cd "$out" && ls -d ./*) | nice -n 19 xz -T4 -6 > "$packed"
+tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --transform "s,^\./,zigame-zig/," \
+    -C "$out" -cf - ./LICENSE ./lib "./$exe" | nice -n 19 xz -T4 -6 > "$packed"
 sha256sum "$packed" | sed "s,  .*/,  ,"
