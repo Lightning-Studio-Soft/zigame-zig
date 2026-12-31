@@ -3,7 +3,8 @@
 //! `.debug_line` longer than any alignment asks for, or more than a page after the sections. (A
 //! section with no file offset, as `.bss` has, may still take its size in the file.) Fails too when
 //! Windows would refuse to load it: the sections must lie end to end in memory, the first at the
-//! headers' size rounded up to the section alignment, and the image must end with the last.
+//! headers' size rounded up to the section alignment, and the image must end with the last. A section
+//! that claims more memory than it has data (one that cannot be written) counts as room kept too: a large image must stay below 2 GiB.
 const std = @import("std");
 
 const page = 4096;
@@ -56,6 +57,12 @@ pub fn main(init: std.process.Init) !void {
         next_rva = std.mem.alignForward(u32, virtual_address + virtual_size, section_alignment);
         const size_of_raw_data = std.mem.readInt(u32, header[16..20], .little);
         const pointer_to_raw_data = std.mem.readInt(u32, header[20..24], .little);
+        const writable = std.mem.readInt(u32, header[36..40], .little) & 0x80000000 != 0;
+        // What can be written may leave its zeros out of the file.
+        if (!writable and virtual_size > std.mem.alignForward(u32, @max(size_of_raw_data, 1), section_alignment)) {
+            std.debug.print("section {s}: {d} bytes in memory for {d} in the file\n", .{ name, virtual_size, size_of_raw_data });
+            failed = true;
+        }
         if (size_of_raw_data == 0) continue;
         if (pointer_to_raw_data == 0) {
             unplaced += size_of_raw_data;
@@ -86,6 +93,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (size_of_image != next_rva) {
         std.debug.print("image: 0x{x} bytes in memory, where the sections end at 0x{x}\n", .{ size_of_image, next_rva });
+        failed = true;
+    }
+    if (size_of_image > 2 << 30) {
+        std.debug.print("image: {d} bytes in memory, and Windows loads at most 2 GiB\n", .{size_of_image});
         failed = true;
     }
     if (image.len > end + unplaced + page) {

@@ -1429,37 +1429,37 @@ pub const Reloc = extern struct {
                     .REL32 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 4)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 4),
                         target_endian,
                     ),
                     .REL32_1 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 5)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 5),
                         target_endian,
                     ),
                     .REL32_2 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 6)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 6),
                         target_endian,
                     ),
                     .REL32_3 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 7)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 7),
                         target_endian,
                     ),
                     .REL32_4 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 8)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 8),
                         target_endian,
                     ),
                     .REL32_5 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 9)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 9),
                         target_endian,
                     ),
                     .SECREL => std.mem.writeInt(
@@ -1499,7 +1499,7 @@ pub const Reloc = extern struct {
                     .REL32 => std.mem.writeInt(
                         i32,
                         loc_slice[0..4],
-                        @intCast(@as(i64, @bitCast(target_rva -% (loc_sym.rva + reloc.offset + 4)))),
+                        relativeAddress(target_rva, loc_sym.rva + reloc.offset + 4),
                         target_endian,
                     ),
                     .SECREL => std.mem.writeInt(
@@ -1511,6 +1511,12 @@ pub const Reloc = extern struct {
                 },
             }
         }
+    }
+
+    /// While an image grows, a section can lie further away than an instruction reaches. It is written
+    /// again when one of the two moves, or the link fails (see `max_image_size`).
+    fn relativeAddress(target_rva: u64, from_rva: u64) i32 {
+        return @truncate(@as(i64, @bitCast(target_rva -% from_rva)));
     }
 
     pub fn delete(reloc: *Reloc, coff: *Coff) void {
@@ -3822,8 +3828,17 @@ fn compactSections(coff: *Coff, tid: Zcu.PerThread.Id) !void {
         coff.optionalHeaderField(.size_of_headers),
         coff.optionalHeaderField(.section_alignment),
     );
-    if (first_rva < coff.section_table.values()[0].si.get(coff).rva)
-        try coff.virtualSlide(0, first_rva);
+    // Each section also gives back the room in memory it had to grow into: left in, a large image is
+    // more than Windows loads.
+    for (coff.section_table.values(), coff.sectionTableSlice()) |entry, *header| {
+        _, const size = entry.si.node(coff).location(mf).resolve(mf);
+        coff.targetStore(&header.virtual_size, @intCast(std.mem.alignForward(
+            u64,
+            @max(size, 1),
+            coff.optionalHeaderField(.section_alignment),
+        )));
+    }
+    try coff.virtualSlide(0, first_rva);
     while (try coff.idle(tid)) {}
 }
 
@@ -6975,6 +6990,18 @@ pub fn flush(
                 .{coff.mf.io_err.?},
             ),
         };
+        // While it is linked an image takes several times what it holds once packed. So this is known only now,
+        // and until now an address may have been cut off.
+        _, const file_size = Node.known.file.location(&coff.mf).resolve(&coff.mf);
+        if (file_size > std.math.maxInt(u32)) return comp.link_diags.fail(
+            "the image takes {Bi:.2} in the file, more than an address in it reaches",
+            .{file_size},
+        );
+        const image_size: u64 = coff.optionalHeaderField(.size_of_image);
+        if (image_size > max_image_size) return comp.link_diags.fail(
+            "the image takes {Bi:.2} in memory, and Windows loads at most {Bi:.0}",
+            .{ image_size, @as(u64, max_image_size) },
+        );
     }
 
     if (comp.emit_implib) |implib_file|
@@ -8011,9 +8038,10 @@ fn flushMoved(coff: *Coff, ni: MappedFile.Node.Index) !void {
                 else
                     ni.fileLocation(&coff.mf, false).offset;
 
+                // The file of an image can take more than 4 GiB while it is linked (see `max_image_size`).
                 return coff.targetStore(
                     &sym.section_number.header(coff).pointer_to_raw_data,
-                    @intCast(file_offset),
+                    if (coff.isImage()) @truncate(file_offset) else @intCast(file_offset),
                 );
             }
         },
@@ -8219,16 +8247,29 @@ fn flushResized(coff: *Coff, ni: MappedFile.Node.Index) !void {
             const sym = si.get(coff);
             const section_index = sym.section_number.toIndex();
             const section = &coff.sectionTableSlice()[section_index];
-            coff.targetStore(&section.size_of_raw_data, @intCast(size));
             if (coff.isImage() and size > coff.targetLoad(&section.virtual_size)) {
+                // Room for more, so that the sections after this one do not move each time.
                 const virtual_size = std.mem.alignForward(
-                    u32,
-                    @intCast(size * 4),
+                    u64,
+                    size + @min(size * 3, max_virtual_growth),
                     coff.optionalHeaderField(.section_alignment),
                 );
-                coff.targetStore(&section.virtual_size, virtual_size);
-                try coff.virtualSlide(section_index + 1, sym.rva + virtual_size);
+                // Before anything moves: an address has 32 bits in the headers, and 31 in an import, which .rdata
+                // holds. What Windows loads is less than what linking takes: `flush` looks at that.
+                const grown_by = virtual_size - coff.targetLoad(&section.virtual_size);
+                const image_size = coff.optionalHeaderField(.size_of_image) + grown_by;
+                const rdata = Symbol.Index.rdata.get(coff);
+                const rdata_index = rdata.section_number.toIndex();
+                const imports_end = @as(u64, rdata.rva) + coff.targetLoad(&coff.sectionTableSlice()[rdata_index].virtual_size) +
+                    if (section_index <= rdata_index) grown_by else 0;
+                if (image_size > std.math.maxInt(u32) or imports_end > 1 << 31) return coff.base.comp.link_diags.fail(
+                    "the image takes {Bi:.2} in memory while it is linked, more than an address in it reaches",
+                    .{image_size},
+                );
+                coff.targetStore(&section.virtual_size, @intCast(virtual_size));
+                try coff.virtualSlide(section_index + 1, @intCast(sym.rva + virtual_size));
             }
+            coff.targetStore(&section.size_of_raw_data, @intCast(size));
 
             if (!coff.isImage()) {
                 if (coff.symbolTableSectionAuxEntryPtr(si.sti(coff))) |aux_ptr|
@@ -8428,6 +8469,11 @@ fn flushSectionMerge(coff: *Coff, index: u32) !void {
         // Renaming pseudo-sections have no effect on the output, so this is a no-op.
     }
 }
+
+/// Windows refuses to load an image that takes more in memory.
+const max_image_size = 2 << 30;
+/// How much memory a section claims at most beyond its size, to grow into.
+const max_virtual_growth = 64 << 20;
 
 fn virtualSlide(coff: *Coff, start_section_index: usize, start_rva: u32) !void {
     var rva = start_rva;
