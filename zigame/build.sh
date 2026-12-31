@@ -18,7 +18,8 @@
 #   tools/zig knows the pinned version by its first part. A tree with changes that are not committed
 #   adds `.dirty`.
 #
-# The archive holds that folder under the name zigame-zig, with no times, owners or order of this machine:
+# The archive holds that folder under the name zigame-zig, with no times, owners, permissions or order of this
+# machine (`xz` writes other bytes with one thread than with several, so the script says how many):
 # zigame's tools/zigame_zig.txt lists its SHA-256, which the last line prints.
 #
 # It takes about half an hour of processor time, 6 GB of memory, and runs at low priority (nice).
@@ -89,6 +90,6 @@ cp "$root/LICENSE" "$out/LICENSE"
 echo "built $out/$exe ($version)"
 
 packed=$(dirname "$out")/zigame-zig-x86_64-$1-$version.tar.xz
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --transform "s,^\./,zigame-zig/," \
-    -C "$out" -cf - $(cd "$out" && ls -d ./*) | nice -n 19 xz -T0 -6 > "$packed"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --transform "s,^\./,zigame-zig/," \
+    -C "$out" -cf - $(cd "$out" && ls -d ./*) | nice -n 19 xz -T4 -6 > "$packed"
 sha256sum "$packed" | sed "s,  .*/,  ,"
